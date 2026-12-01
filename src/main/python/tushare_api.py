@@ -2447,6 +2447,11 @@ class TushareAPI:
         if is_board_code(secid):
             return TushareAPI._get_trend_from_eastmoney(secid)
 
+        # 指数（上证指数 / 深证成指 / 创业板指、东财指数、中证/国证指数）：
+        # 走腾讯分钟接口，不依赖 akshare，因此放在下面的 ak 检查之前
+        if is_index_code(secid):
+            return TushareAPI._get_trend_from_tencent_minute(secid)
+
         if ak is None:
             return {"error": "akshare 未安装，无法获取分时数据"}
         try:

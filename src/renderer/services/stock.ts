@@ -4824,6 +4824,16 @@ export async function GetTrendFromDataSource(source: Enums.FundApiType, secid: s
   if (source === Enums.FundApiType.Eastmoney) {
     return GetTrendFromEastmoney(secid);
   }
+  /**
+   * 指数（上证指数 / 深证成指 / 创业板指 …）在 Tushare 数据源下必须走 tushare 链：
+   * 下面「默认 Akshare」的兜底不看数据源，而 akshare 链的指数分时依赖 python 侧的
+   * 东财 trends2 请求（易被断连 RemoteDisconnected），Tushare 侧则走腾讯分钟接口。
+   * 个股仍沿用原链路，避免改变现有的分时口径。
+   */
+  if (source === Enums.FundApiType.Tushare && Helpers.Stock.IsIndexSecid(secid)) {
+    const r = await TushareAPI.GetTrendFromTushare(secid);
+    return { ...r, trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends) };
+  }
   // if (source === Enums.FundApiType.Tushare) {
   //   return TushareAPI.GetTrendFromTushare(secid);
   // }

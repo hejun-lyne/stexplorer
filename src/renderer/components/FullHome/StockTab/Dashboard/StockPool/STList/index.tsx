@@ -91,9 +91,12 @@ import { MA_BAND_OPTIONS, MaBand, parseMaBand } from '@/helpers/maBand';
 import { filterThemeBoards } from '@/helpers/boardFilter';
 import { saveTrainDayAction, setTrainTimeAction } from '@/actions/train';
 import { toggleStockFavoriteAction } from '@/actions/setting';
-import { FavoriteKeyOfMode } from '@/helpers/setting';
+import { FavoriteKeyOfMode, FavoriteTagsKeyOfMode } from '@/helpers/setting';
 import { fillPendingBuyTradesAction } from '@/actions/stock';
 import ScoreStockPanel from './ScoreStockPanel';
+
+/** 收藏标签映射为空时的固定引用：避免 selector 每次返回新对象导致多余重渲染 */
+const EMPTY_FAVORITE_TAGS: Record<string, string[]> = {};
 
 /** 观察名单状态标记：当日强势、最近入池或仍在半衰期权重内的成员 */
 const WatchlistTag: React.FC<{ meta?: StrongWatchlistMeta }> = ({ meta }) => {
@@ -110,6 +113,46 @@ const WatchlistTag: React.FC<{ meta?: StrongWatchlistMeta }> = ({ meta }) => {
         {label}
       </Tag>
     </Tooltip>
+  );
+};
+
+/**
+ * 收藏股的自定义标签：显示在股票名字后面
+ *
+ * 标签在右侧单股面板里打（只有已收藏的股票能打），列表行只做只读展示：
+ * 最多显示 2 枚，其余折成 +N，悬停看全部标签。
+ */
+const FavoriteTagsTag: React.FC<{ tags?: string[] }> = ({ tags }) => {
+  const list = Array.isArray(tags) ? tags.filter(Boolean) : [];
+  if (!list.length) {
+    return null;
+  }
+  const shown = list.slice(0, 2);
+  return (
+    <span
+      title={list.join('、')}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 2,
+        flex: '0 0 auto',
+        minWidth: 0,
+        overflow: 'hidden',
+      }}
+    >
+      {shown.map((t) => (
+        <Tag
+          key={t}
+          style={{ margin: 0, padding: '0 3px', fontSize: 10, lineHeight: '14px' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {t}
+        </Tag>
+      ))}
+      {list.length > shown.length ? (
+        <span style={{ fontSize: 10, color: 'var(--secondary-text-color)' }}>+{list.length - shown.length}</span>
+      ) : null}
+    </span>
   );
 };
 
@@ -863,6 +906,11 @@ const STList: React.FC<STListProps> = ({
     return s[FavoriteKeyOfMode(s)];
   });
   const favoriteSet = React.useMemo(() => new Set<string>(favoriteCodes || []), [favoriteCodes]);
+  // 收藏股的自定义标签（6 位代码 -> 标签数组）：与收藏列表一样按训练 / 非训练模式隔离
+  const favoriteTagsByCode = useSelector((state: StoreState) => {
+    const s = state.setting.systemSetting;
+    return s[FavoriteTagsKeyOfMode(s)] || EMPTY_FAVORITE_TAGS;
+  });
   const isFavorited = useCallback((item: any) => favoriteSet.has(codeOfListItem(item)), [favoriteSet]);
   // 训练工具栏维护的交易日列表 / 训练进度（训练模式下 STList 也要能按交易日推进）
   const { days: trainDays, progress: trainProgress } = useSelector((state: StoreState) => state.train);
@@ -1397,6 +1445,55 @@ const STList: React.FC<STListProps> = ({
     (stocks as any[]).forEach(put);
     return map;
   }, [stocks, poolStocks]);
+
+  /**
+   * 收藏股流通市值兜底
+   *
+   * 收藏的股票可以不在当前板块列表里，上面的快照 map 取不到它们，
+   * 结果列的市值就会是 "--"。这里按代码批量补一次详情接口的 lt（亿元）。
+   */
+  const [favoriteCapByCode, setFavoriteCapByCode] = useState<Record<string, number>>({});
+  const favoriteCapRequestedRef = React.useRef<Set<string>>(new Set());
+  const marketCapYiByCodeRef = React.useRef(marketCapYiByCode);
+  marketCapYiByCodeRef.current = marketCapYiByCode;
+
+  useEffect(() => {
+    const missing = (favoriteCodes || [])
+      .map((c) => String(c || '').trim())
+      .filter(
+        (c) => c && marketCapYiByCodeRef.current[c] === undefined && !favoriteCapRequestedRef.current.has(c)
+      );
+    if (!missing.length) {
+      return () => {};
+    }
+    // 每只只请求一次：接口失败或没给市值时不要跟着实时刷新反复请求
+    missing.forEach((c) => favoriteCapRequestedRef.current.add(c));
+    let canceled = false;
+    Services.Tushare.GetDetailsFromTushareBatch(
+      missing.map((c) => (c.startsWith('6') ? `1.${c}` : `0.${c}`))
+    )
+      .then((details) => {
+        if (canceled) {
+          return;
+        }
+        const caps: Record<string, number> = {};
+        (details || []).forEach((d, i) => {
+          const yi = marketCapYiOf(d);
+          if (yi !== undefined && yi > 0 && missing[i]) {
+            caps[missing[i]] = yi;
+          }
+        });
+        if (Object.keys(caps).length) {
+          setFavoriteCapByCode((prev) => ({ ...prev, ...caps }));
+        }
+      })
+      .catch((e: any) => {
+        console.warn('[短线评分] 收藏股票流通市值补全失败:', e?.message || e);
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [favoriteCodes]);
 
   /** 股票代码 -> 观察名单权重标记：短线评分结果行按当前股票池快照补齐 */
   const watchlistMetaByCode = React.useMemo<Record<string, StrongWatchlistMeta>>(() => {
@@ -4642,7 +4739,7 @@ const STList: React.FC<STListProps> = ({
           <Col
             span={2}
             style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
-            title="流通市值（亿元）：取自当前板块股票池 / 强势股池快照，与工具栏「市值区间」筛选同一口径；结果行本身不带市值"
+            title="流通市值（亿元）：取自当前板块股票池 / 强势股池快照；收藏但不在池子里的股票取详情接口，与工具栏「市值区间」筛选同一口径；结果行本身不带市值"
           >
             流通市值
           </Col>
@@ -5012,6 +5109,7 @@ const STList: React.FC<STListProps> = ({
                 <WatchlistTag meta={(s as any).watchlist || watchlistMetaByCode[codeOfListItem(s)]} />
                 {strongTagOf(s)}
                 {s.name}
+                <FavoriteTagsTag tags={favoriteTagsByCode[codeOfListItem(s)]} />
               </Col>
               <Col span={3} className={Utils.GetValueColor(s.zdd).textClass}>
                 {s.zx.toFixed(2)}
@@ -5162,8 +5260,8 @@ const STList: React.FC<STListProps> = ({
             // 收藏统一按 6 位代码存取（行数据的 code 可能是 ts_code 形态）
             const rowCode = codeOfListItem(s);
             const rowFavorited = favoriteSet.has(rowCode);
-            // 流通市值（亿元）：评分行不带市值，回退到当前股票池快照
-            const capYi = marketCapYiOf(s) ?? marketCapYiByCode[rowCode];
+            // 流通市值（亿元）：评分行不带市值，依次回退到当前股票池快照、收藏股详情补全
+            const capYi = marketCapYiOf(s) ?? marketCapYiByCode[rowCode] ?? favoriteCapByCode[rowCode];
             return (
               <Row
                 key={s.code}
@@ -5211,6 +5309,7 @@ const STList: React.FC<STListProps> = ({
                     <StockRoleTag role={roleByCode[rowCode]} />
                     {strongTagOf(s)}
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{rowName}</span>
+                    <FavoriteTagsTag tags={favoriteTagsByCode[rowCode]} />
                     {newEntryCodes.has(s.code) && (
                       <span
                         className={styles.newEntryTag}

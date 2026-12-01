@@ -1948,6 +1948,71 @@ export function GetStockType(secid: string) {
   return Enums.StockMarketType.Zindex;
 }
 
+/**
+ * 个股分时图「叠加对比指数」
+ *
+ * 创业板（300 / 301）→ 创业板指（0.399006）
+ * 上证（60 / 68 科创板）→ 上证指数（1.000001）
+ * 深证（000 / 001 / 002 / 003）→ 深证成指（0.399001）
+ *
+ * 非 A 股（港股 / 美股 / 板块 / 期货等）以及指数自身不叠加，返回 null。
+ */
+export function GetTrendOverlayIndex(secid: string): { secid: string; name: string } | null {
+  const id = String(secid || '');
+  const market = id.split('.')[0];
+  const code = GetStockCode(id);
+  if (!/^\d{6}$/.test(code)) {
+    return null;
+  }
+  // 指数自身（沪市指数 1.000xxx / 深市指数 0.399xxx）不再叠加对比指数
+  if ((market === '1' && /^000/.test(code)) || (market === '0' && /^399/.test(code))) {
+    return null;
+  }
+  if (market !== '0' && market !== '1') {
+    return null;
+  }
+  if (/^(300|301)/.test(code)) {
+    return { secid: '0.399006', name: '创业板指' };
+  }
+  if (market === '1' || /^(60|68)/.test(code)) {
+    return { secid: '1.000001', name: '上证指数' };
+  }
+  if (/^(000|001|002|003)/.test(code)) {
+    return { secid: '0.399001', name: '深证成指' };
+  }
+  return null;
+}
+
+/**
+ * 是否为指数（上证指数 1.000001、深证成指 0.399001、创业板指 0.399006、国证/中证指数等）
+ *
+ * 与 python 侧 is_index_code 口径保持一致：指数不能用个股分时接口取数。
+ */
+export function IsIndexSecid(secid: string): boolean {
+  const id = String(secid || '');
+  const [market, code] = id.split('.');
+  if (!/^\d{6}$/.test(code || '')) {
+    return false;
+  }
+  // 东财指数 / 板块
+  if (market === '2') {
+    return true;
+  }
+  // 深市指数：399xxx
+  if (code.startsWith('399')) {
+    return true;
+  }
+  // 沪市指数：market=1 的 000xxx（market=0 的 000xxx 是深市个股）
+  if (market === '1' && code.startsWith('000')) {
+    return true;
+  }
+  // 国证 / 中证等：market 0/1 且代码以 9 开头（A 股个股不用 9 开头）
+  if ((market === '0' || market === '1') && code.startsWith('9')) {
+    return true;
+  }
+  return false;
+}
+
 export function ComputJLInfo(klines: Stock.KLineItem[], bDate: string, p1 = 2, p2 = 1.1) {
   if (!klines) {
     return;

@@ -193,6 +193,105 @@ def is_board_code(secid: str) -> bool:
     return code.startswith("BK") or code.startswith("88") or code.startswith("3")
 
 
+def is_index_code(secid: str) -> bool:
+    """判断是否为指数代码（上证指数、深证指数、创业板指、东财指数等）
+
+    个股分时接口（腾讯分笔）不支持指数，指数分时走腾讯分钟接口
+    （见 get_index_trend_from_tencent）。
+    """
+    if "." in secid:
+        mk, code = secid.split(".")
+        # 深市指数：399xxx（如创业板指 399006、深证成指 399001）
+        if code.startswith("399"):
+            return True
+        # 沪市指数：000xxx 且 market == 1（上证指数 1.000001 等；0.000001 是平安银行）
+        if code.startswith("000") and mk == "1":
+            return True
+        # 东财指数：market == 2
+        if mk == "2":
+            return True
+        # 其他指数（国证、中证等）：market 0/1 且代码以 9 开头的 6 位数字
+        if mk in ("0", "1") and code.startswith("9") and len(code) == 6 and code.isdigit():
+            return True
+    return False
+
+
+def _to_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _to_int(value: Any) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_index_trend_from_tencent(secid: str) -> List[Dict[str, Any]]:
+    """指数分时：腾讯分钟接口（个股分笔接口不支持指数）
+
+    接口: https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=sh000001
+    返回每行 "HHMM 现价 累计成交量(手) 累计成交额(元)"，对累计值做差分得到每分钟成交量，
+    字段口径与个股分时一致（datetime/current/last/vol/average/up）。
+    """
+    if requests is None:
+        return {"error": "requests 未安装"}
+    try:
+        symbol = convert_secid_to_tx_symbol(secid)
+        resp = requests.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+            params={"code": symbol},
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+        )
+        resp.encoding = "utf-8"
+        node = ((resp.json().get("data") or {}).get(symbol)) or {}
+        minute = node.get("data") or {}
+        rows = minute.get("data") or []
+        date_str = str(minute.get("date") or "")
+        if len(date_str) == 8 and date_str.isdigit():
+            day = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
+        else:
+            day = datetime.now().strftime("%Y-%m-%d")
+
+        trends = []
+        prev_cum_vol = 0
+        prev_close = None
+        for row in rows:
+            parts = str(row).split()
+            if len(parts) < 2 or len(parts[0]) < 4:
+                continue
+            current = _to_float(parts[1])
+            if current <= 0:
+                continue
+            cum_vol = _to_int(parts[2]) if len(parts) > 2 else 0
+            minute_vol = cum_vol - prev_cum_vol
+            if minute_vol < 0:
+                minute_vol = 0
+            prev_cum_vol = cum_vol
+            # 均价：累计成交额 / (累计成交量×100)，与个股分时口径一致
+            average = (cum_vol and _to_float(parts[3]) / (cum_vol * 100)) or current
+            last = prev_close if prev_close is not None else current
+            hhmm = parts[0]
+            trends.append({
+                "datetime": f"{day} {hhmm[:2]}:{hhmm[2:4]}",
+                "current": current,
+                "last": last,
+                "vol": minute_vol,
+                "average": round(average, 2),
+                "up": 1 if current >= last else -1,
+            })
+            prev_close = current
+        if not trends:
+            return {"error": "No trend data available"}
+        return trends
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def is_hk_code(secid: str) -> bool:
     """判断是否为港股代码（含港股指数）
     
@@ -683,10 +782,14 @@ class AkshareAPI:
         对于 market==2 的指数/板块代码，使用东方财富分时接口（腾讯个股接口不支持）
         """
         try:
-            # 指数/板块代码（market==2），腾讯个股分时接口不支持，直接用东方财富
+            # 指数/板块代码（market==2 或 指数代码），腾讯个股分时接口不支持，直接用东方财富
             if "." in secid and secid.split(".")[0] == "2":
                 return AkshareAPI._get_trend_from_eastmoney(secid)
-            
+            # 上证指数 / 深证成指 / 创业板指等：个股分笔接口拿不到，
+            # 走腾讯分钟接口（东财 trends2 在部分网络下会被直接断连）
+            if is_index_code(secid):
+                return get_index_trend_from_tencent(secid)
+
             # 港股（含港股指数）腾讯个股分时接口不支持，直接用东方财富
             if is_hk_code(secid):
                 return AkshareAPI._get_trend_from_eastmoney(secid)
@@ -760,9 +863,11 @@ class AkshareAPI:
             return trends
         except Exception as e:
             try:
-                # market==2 指数走东方财富接口
+                # market==2 走东方财富接口，指数走腾讯分钟接口
                 if "." in secid and secid.split(".")[0] == "2":
                     return AkshareAPI._get_trend_from_eastmoney(secid)
+                if is_index_code(secid):
+                    return get_index_trend_from_tencent(secid)
                 return AkshareAPI._get_trend_from_163(secid)
             except:
                 return {"error": str(e)}

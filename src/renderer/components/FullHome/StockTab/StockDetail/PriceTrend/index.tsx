@@ -427,6 +427,116 @@ function getVolSeries(data: any[]) {
     data,
   };
 }
+/** 叠加对比指数分时的线色（与价格红绿、均价蓝区分开） */
+const indexLineColor = '#8b5cf6';
+/** 叠加对比指数分时的 series 名 */
+const INDEX_SERIES_NAME = '指数';
+/** 取分时时间里的 HH:mm（兼容 "YYYY-MM-DD HH:mm" 与 "HH:mm:ss"） */
+function trendClockOf(datetime: string) {
+  const matched = String(datetime || '').match(/(\d{2}):(\d{2})/);
+  return matched ? `${matched[1]}:${matched[2]}` : '';
+}
+/** 分时图叠加的对比指数（原始分时 + 显示名） */
+interface TrendIndexInput {
+  name: string;
+  trends: Stock.TrendItem[];
+}
+interface TrendIndexOverlay {
+  /** 归一化到股票价格刻度的叠加线数据（与股票分时同一分钟轴） */
+  values: (number | null)[];
+  /** 指数原始点位（tooltip 用），缺分钟为 null */
+  raws: (number | null)[];
+  /** 指数首个点位，归一化基准 */
+  first: number;
+  /** 归一化基准价（股票昨收） */
+  base: number;
+}
+/**
+ * 把指数分时归一化到股票的价格刻度并按股票分时的分钟对齐
+ *
+ * 归一化口径：股票昨收 ↔ 指数首个点位，即
+ *   归一化值 = 股票昨收 × 指数现价 / 指数首个点位
+ * 这样指数叠加线与个股价格线共用同一条昨收基准，两者的涨跌幅可以直接对照着看。
+ */
+function buildTrendIndexOverlay(
+  stockTrends: Stock.TrendItem[],
+  indexTrends: Stock.TrendItem[],
+  zs: number
+): TrendIndexOverlay | null {
+  if (!stockTrends.length || !indexTrends.length) {
+    return null;
+  }
+  const firstItem = indexTrends.find((t) => Number(t.current) > 0);
+  const first = firstItem ? Number(firstItem.current) : 0;
+  if (!(first > 0)) {
+    return null;
+  }
+  const base = zs > 0 ? zs : Number(stockTrends[0]?.current) || 0;
+  if (!(base > 0)) {
+    return null;
+  }
+  const indexMap = new Map<string, number>();
+  indexTrends.forEach((t) => {
+    const clock = trendClockOf(t.datetime);
+    const current = Number(t.current);
+    if (clock && current > 0) {
+      indexMap.set(clock, current);
+    }
+  });
+  const values: (number | null)[] = [];
+  const raws: (number | null)[] = [];
+  let lastValue: number | null = null;
+  stockTrends.forEach((t) => {
+    const current = indexMap.get(trendClockOf(t.datetime));
+    if (current) {
+      lastValue = Number(((base * current) / first).toFixed(3));
+      values.push(lastValue);
+      raws.push(current);
+    } else {
+      // 指数该分钟无数据（停牌 / 无成交）时沿用上一分钟，避免叠加线断开
+      values.push(lastValue);
+      raws.push(null);
+    }
+  });
+  return { values, raws, first, base };
+}
+function getIndexSeries(overlay: TrendIndexOverlay) {
+  return {
+    name: INDEX_SERIES_NAME,
+    stype: 'idx',
+    type: 'line',
+    data: overlay.values,
+    showSymbol: false,
+    symbol: 'none',
+    smooth: false,
+    connectNulls: true,
+    z: 3,
+    lineStyle: {
+      width: 1,
+      color: indexLineColor,
+      type: 'dashed',
+    },
+    itemStyle: {
+      color: indexLineColor,
+    },
+  };
+}
+/** 指数叠加线固定放在 series 末尾，避免影响分时图对价格 / 成交量 / 均价的下标写法 */
+function applyTrendIndexSeries(opts: any, overlay: TrendIndexOverlay | null) {
+  const index = opts.series.findIndex((s: any) => s && s.stype === 'idx');
+  if (!overlay) {
+    if (index >= 0) {
+      opts.series.splice(index, 1);
+    }
+    return;
+  }
+  const series = getIndexSeries(overlay);
+  if (index >= 0) {
+    opts.series[index] = series;
+  } else {
+    opts.series.push(series);
+  }
+}
 function getTechSeriesWithResult(techType: TechIndicatorType, values: number[][], names: string[]) {
   const axisIndex = 2;
   if (techType == TechIndicatorType.MACD) {
@@ -854,7 +964,7 @@ function getChouMaSeries(zx: number, avg: number, steps: string[], values: numbe
     yAxisIndex: index,
   };
 }
-function tChartTipFormatter(zs: number) {
+function tChartTipFormatter(zs: number, indexOverlay?: (TrendIndexOverlay & { name: string }) | null) {
   return (params: any[]) => {
     let text = `<div style="width: 200px"><div style="font-weight:bold;">${params[0].axisValue}</div>`; // 时间
     params.forEach((p: any) => {
@@ -871,6 +981,18 @@ function tChartTipFormatter(zs: number) {
         text += `<div style="display: flex; justify-content: space-between;"><span>成交量:</span><span>${
           (p.data[1] / 10000).toFixed(2) + '万手'
         }</span></div>`;
+      } else if (p.seriesName == INDEX_SERIES_NAME && indexOverlay) {
+        // 叠加指数：点位取原始值，涨跌幅相对指数首个点位（与叠加线的归一化口径一致）
+        const raw = indexOverlay.raws[p.dataIndex];
+        if (typeof raw === 'number' && raw > 0) {
+          const zdf = (raw / indexOverlay.first - 1) * 100;
+          text += `<div style="display: flex; justify-content: space-between; color: ${indexLineColor};"><span>${
+            indexOverlay.name
+          }:</span><span>${raw.toFixed(2)}</span></div>`;
+          text += `<div style="display: flex; justify-content: space-between;" class="${
+            zdf >= 0 ? 'text-up' : 'text-down'
+          }"><span>指数较开盘:</span><span>${zdf >= 0 ? '+' : ''}${zdf.toFixed(2)}%</span></div>`;
+        }
       }
     });
     text += '</div>';
@@ -1135,12 +1257,20 @@ function alignChouma(ks: { zg: number; zd: number }[], cm: Stock.ChouMaItem, ran
     avgCost: cm.avgCost,
   };
 }
-function setupTrendChart(darkMode: boolean, trends: Stock.TrendItem[], zs: number, stockMarkLines?: number[]) {
+function setupTrendChart(
+  darkMode: boolean,
+  trends: Stock.TrendItem[],
+  zs: number,
+  stockMarkLines?: number[],
+  indexInput?: TrendIndexInput
+) {
   const options = baseTChartOptions(darkMode);
   options.grid = getGridOption(false);
   options.visualMap = getVisualMap();
   options.axisPointer = getAxisPointer();
-  options.tooltip.formatter = tChartTipFormatter(zs);
+  // 叠加对比指数分时（按个股所属市场：创业板指 / 上证指数 / 深证成指），归一化到个股价格刻度
+  const indexOverlay = indexInput ? buildTrendIndexOverlay(trends, indexInput.trends, zs) : null;
+  options.tooltip.formatter = tChartTipFormatter(zs, indexOverlay && indexInput ? { ...indexOverlay, name: indexInput.name } : null);
   const dates = trends.map(({ datetime }) => datetime.length >= 10 ? datetime.split(' ')[1] : datetime);
   options.xAxis = getxAxis(dates);
   // 停牌 / 训练日尚未推进时可能拿到空分时：不能对空数组取 trends[0]，用昨收撑开一个默认区间
@@ -1148,6 +1278,10 @@ function setupTrendChart(darkMode: boolean, trends: Stock.TrendItem[], zs: numbe
   const vals = trends.length
     ? trends.map((t) => t.current).concat(hasAverage ? trends.map((t) => t.average) : [])
     : [zs > 0 ? zs : 1];
+  if (indexOverlay) {
+    // y 轴范围要带上叠加线，否则指数走势会被裁到价格区间外
+    vals.push(...(indexOverlay.values.filter((v) => typeof v === 'number') as number[]));
+  }
   const yMin = Math.min(...vals) * 0.999;
   const yMax = Math.max(...vals) * 1.001;
   options.yAxis = getyAxis(darkMode, [yMin, yMax]);
@@ -1181,43 +1315,70 @@ function setupTrendChart(darkMode: boolean, trends: Stock.TrendItem[], zs: numbe
   if (hasAverage) {
     options.series.push(getAvgSeries(trends));
   }
+  // 指数叠加线固定放最后（不影响上面的下标写法）
+  applyTrendIndexSeries(options, indexOverlay);
   return options;
 }
-function updateTrendChart(opts: any, darkMode: boolean, trends: Stock.TrendItem[], zs: number, stockMarkLines?: number[]) {
+function updateTrendChart(
+  opts: any,
+  darkMode: boolean,
+  trends: Stock.TrendItem[],
+  zs: number,
+  stockMarkLines?: number[],
+  indexInput?: TrendIndexInput
+) {
   opts.darkMode = darkMode;
-  opts.tooltip.formatter = tChartTipFormatter(zs);
   const dates = trends.map(({ datetime }) => datetime.length >= 10 ? datetime.split(' ')[1] : datetime);
   for (let i = 0; i < opts.xAxis.length; i++) {
     opts.xAxis[i].data = dates;
   }
+  const priceSeries = opts.series.find((s: any) => s && s.name == '价格');
+  const volSeries = opts.series.find((s: any) => s && s.name == '成交量');
+  const avgIndex = opts.series.findIndex((s: any) => s && s.name == '均价');
   // 该交易日没有分时数据时清空图形（历史分时取不到 / 停牌），不能保留上一天的分时
   if (!trends.length) {
-    opts.series[0].data = [];
-    opts.series[1].data = [];
-    if (opts.series.length > 2) {
-      opts.series[2].data = [];
+    if (priceSeries) {
+      priceSeries.data = [];
+      priceSeries.markLine.data = getMarkLineData(darkMode, zs, undefined);
     }
-    opts.series[0].markLine.data = getMarkLineData(darkMode, zs, undefined);
+    if (volSeries) {
+      volSeries.data = [];
+    }
+    if (avgIndex >= 0) {
+      opts.series[avgIndex].data = [];
+    }
+    opts.tooltip.formatter = tChartTipFormatter(zs);
+    applyTrendIndexSeries(opts, null);
     return;
   }
+  const indexOverlay = indexInput ? buildTrendIndexOverlay(trends, indexInput.trends, zs) : null;
+  opts.tooltip.formatter = tChartTipFormatter(zs, indexOverlay && indexInput ? { ...indexOverlay, name: indexInput.name } : null);
   const hasAverage = trends.some((t) => !!t.average);
   const vals = trends.map((t) => t.current).concat(hasAverage ? trends.map((t) => t.average) : []);
+  if (indexOverlay) {
+    // y 轴范围要带上叠加线，否则指数走势会被裁到价格区间外
+    vals.push(...(indexOverlay.values.filter((v) => typeof v === 'number') as number[]));
+  }
   const yMin = Math.min(...vals) * 0.999;
   const yMax = Math.max(...vals) * 1.001;
   opts.yAxis[0].min = yMin;
   opts.yAxis[0].max = yMax;
-  opts.series[0].lineStyle.color = Utils.GetValueColor(Number(trends[trends.length - 1]?.current) - zs).color;
-  opts.series[0].data = trends.map(({ current }) => current); // 价格
-  opts.series[1].data = trends.map(({ current, vol, last }, i) => [i, vol, current > last ? 1 : -1]); // 成交量
+  if (priceSeries) {
+    priceSeries.lineStyle.color = Utils.GetValueColor(Number(trends[trends.length - 1]?.current) - zs).color;
+    priceSeries.data = trends.map(({ current }) => current); // 价格
+  }
+  if (volSeries) {
+    volSeries.data = trends.map(({ current, vol, last }, i) => [i, vol, current > last ? 1 : -1]); // 成交量
+  }
   if (hasAverage) {
     // 首次拿到空分时时没建均价序列（见 setupTrendChart），这里补上后再填数据
-    if (opts.series.length > 2) {
-      opts.series[2].data = trends.map(({ average }) => average); // 平均价格
+    if (avgIndex >= 0) {
+      opts.series[avgIndex].data = trends.map(({ average }) => average); // 平均价格
     } else {
       opts.series.push(getAvgSeries(trends));
     }
-  } else if (opts.series.length > 2) {
-    opts.series[2].data = [];
+  } else if (avgIndex >= 0) {
+    opts.series[avgIndex].data = [];
   }
   // 更新 markLine：保留昨收和 GSpot，替换 stockMarkLines
   const currentPrice = Number(trends[trends.length - 1]?.current);
@@ -1239,7 +1400,11 @@ function updateTrendChart(opts: any, darkMode: boolean, trends: Stock.TrendItem[
       }
     });
   }
-  opts.series[0].markLine.data = baseMarkLines;
+  if (priceSeries) {
+    priceSeries.markLine.data = baseMarkLines;
+  }
+  // 指数叠加线随个股分时同步刷新（首次没有 / 之后消失都要在此增删）
+  applyTrendIndexSeries(opts, indexOverlay);
   // macd
   // const macds = Tech.calculateMACD(trends.map((_) => _.current), 89, 25, 13); //macd(trends.map((_) => _.current));
   // opts.series[3].data = macds.histogram;
@@ -1684,6 +1849,31 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
     const { kLineApiSourceSetting } = useSelector((state: StoreState) => state.setting.systemSetting);
     const [currentActivePeriod, setCurrentActivePeriod] = useState<Stock.PeriodMarkItem | null | undefined>(null);
     const [chartOptions, setChartOptions] = useState<any>({});
+    /**
+     * 分时图叠加的对比指数（创业板→创业板指 / 沪市→上证指数 / 深市→深证成指）
+     * 非 A 股、指数自身不叠加
+     */
+    const overlayIndex = useMemo(() => Helpers.Stock.GetTrendOverlayIndex(secid), [secid]);
+    /** 实时指数分时（原始点位，展示时按个股昨收归一化） */
+    const [indexTrends, setIndexTrends] = useState<Stock.TrendItem[]>([]);
+    /** 训练日指数分时的完整序列，按共享训练时钟截断后再上图 */
+    const [trainIndexTrendsRaw, setTrainIndexTrendsRaw] = useState<Stock.TrendItem[]>([]);
+    const trainIndexTrendsCut = useMemo(
+      () => (trainClockStarted ? TrainFilter.CutTrendsByClock(trainIndexTrendsRaw, trainClock) : []),
+      [trainIndexTrendsRaw, trainClock, trainClockStarted]
+    );
+    /** 正在看历史交易日（分时下拉切到非最新交易日）：指数分时也要取同一交易日的 */
+    const viewingHistTrend = trendDates.length > 1 && currentTrendDate != trendDates[trendDates.length - 1];
+    /** 历史交易日的指数分时（与个股历史分时同一交易日） */
+    const [histIndexTrends, setHistIndexTrends] = useState<Stock.TrendItem[]>([]);
+    const chartIndexTrends = trainActive ? trainIndexTrendsCut : viewingHistTrend ? histIndexTrends : indexTrends;
+    const trendIndexInput = useMemo<TrendIndexInput | undefined>(
+      () => (overlayIndex && chartIndexTrends.length ? { name: overlayIndex.name, trends: chartIndexTrends } : undefined),
+      [overlayIndex, chartIndexTrends]
+    );
+    // 分时图重建在节流回调里执行，用 ref 保证拿到最新指数分时
+    const trendIndexInputRef = useRef<TrendIndexInput | undefined>(trendIndexInput);
+    trendIndexInputRef.current = trendIndexInput;
 
     // 今日是否交易日（按数据源查交易日历）。异步未返回前为 null，此时用「工作日」兜底，
     // 避免非交易时段（午休/盘后）因判定未就绪而漏掉当日K的合成。
@@ -1903,9 +2093,9 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
           if (prevK) tzs = prevK.sp;
         }
         if (chartOptions[0]) {
-          updateTrendChart(chartOptions[0], darkMode, data.trends, tzs, config?.markLines);
+          updateTrendChart(chartOptions[0], darkMode, data.trends, tzs, config?.markLines, trendIndexInputRef.current);
         } else {
-          chartOptions[0] = setupTrendChart(darkMode, data.trends || [], tzs, config?.markLines);
+          chartOptions[0] = setupTrendChart(darkMode, data.trends || [], tzs, config?.markLines, trendIndexInputRef.current);
         }
         setChartOptions({
           ...chartOptions,
@@ -1925,6 +2115,93 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       },
       cacheKey: `GetStockTrendsAndFlows/${secid}${trainCacheSuffix}`,
     });
+    /** 叠加对比指数的实时分时（同一条取数链，指数 secid 由后端走指数分时接口） */
+    const { run: runGetIndexTrends } = useRequest(Services.Stock.GetTrendFromDataSource, {
+      manual: true,
+      onSuccess: (data: any) => setIndexTrends((data?.trends || []) as Stock.TrendItem[]),
+    });
+    /** 训练日的指数分时：实时接口拿到的是真实最新交易日（属于未来数据），必须走历史分时 */
+    const { run: runGetTrainIndexTrends } = useRequest(Services.Stock.requestHistTrends, {
+      manual: true,
+      onSuccess: (data: Stock.TrendItem[]) => setTrainIndexTrendsRaw(Array.isArray(data) ? data : []),
+    });
+    /** 历史交易日的指数分时（分时下拉切到历史交易日时用） */
+    const { run: runGetHistIndexTrends } = useRequest(Services.Stock.requestHistTrends, {
+      manual: true,
+      onSuccess: (data: Stock.TrendItem[]) => setHistIndexTrends(Array.isArray(data) ? data : []),
+    });
+    // 切换到另一只股票（对比指数也变了）时先清掉上一只股票的指数分时，避免短暂错配
+    useEffect(() => {
+      setIndexTrends([]);
+      setTrainIndexTrendsRaw([]);
+      setHistIndexTrends([]);
+    }, [overlayIndex?.secid]);
+    useEffect(() => {
+      if (!overlayIndex) {
+        setIndexTrends([]);
+        setTrainIndexTrendsRaw([]);
+        setHistIndexTrends([]);
+        return;
+      }
+      if (!active) {
+        return;
+      }
+      if (trainActive) {
+        if (trainDate) {
+          runGetTrainIndexTrends(overlayIndex.secid, trainDate);
+        }
+        return;
+      }
+      if (backtestDate || viewingHistTrend) {
+        // 回测 / 历史交易日：不覆盖实时指数分时，历史交易日的指数由下方 effect 单独取
+        return;
+      }
+      runGetIndexTrends(kLineApiSourceSetting, overlayIndex.secid);
+    }, [overlayIndex?.secid, secid, active, trainActive, trainDate, backtestDate, viewingHistTrend, kLineApiSourceSetting]);
+    useEffect(() => {
+      if (!overlayIndex || !active || !viewingHistTrend) {
+        setHistIndexTrends([]);
+        return;
+      }
+      runGetHistIndexTrends(overlayIndex.secid, currentTrendDate);
+    }, [overlayIndex?.secid, active, viewingHistTrend, currentTrendDate]);
+    // 盘中跟随个股分时刷新叠加指数（个股走长连接推送，指数按分钟轮询即可）
+    useInterval(
+      () => {
+        if (!overlayIndex) {
+          return;
+        }
+        runGetIndexTrends(kLineApiSourceSetting, overlayIndex.secid);
+      },
+      active && !trainActive && !backtestDate && !viewingHistTrend && Utils.JudgeWorkDayTime(new Date().getTime())
+        ? 60 * 1000
+        : undefined
+    );
+    // 指数分时到达 / 变化后重画分时图（分时图只由个股分时驱动更新，不重画不会出现叠加线）
+    useEffect(() => {
+      const trends = trendDataRef.current.trends;
+      if (!trends.length) {
+        return;
+      }
+      updateTrendsOption({ trends });
+    }, [trendIndexInput]);
+    /** 分时图头部的叠加指数摘要（末点位 + 相对首个点位的涨跌幅） */
+    const indexTrendBrief = useMemo(() => {
+      if (!overlayIndex || !trendIndexInput) {
+        return null;
+      }
+      const valid = trendIndexInput.trends.filter((t) => Number(t.current) > 0);
+      if (!valid.length) {
+        return null;
+      }
+      const first = Number(valid[0].current);
+      const last = Number(valid[valid.length - 1].current);
+      return {
+        name: overlayIndex.name,
+        last,
+        zdf: first > 0 ? (last / first - 1) * 100 : 0,
+      };
+    }, [overlayIndex, trendIndexInput]);
     const [bankuais, setBankuais] = useState<Stock.BanKuai[]>([]);
     const [currentBK, setCurrentBK] = useState<string | null>(null);
     const { run: runGetBankuais } = useRequest(Services.Stock.GetStockBankuaisFromEastmoney, {
@@ -3687,6 +3964,18 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
                     最新:{trendData.trends[trendData.trends.length - 1].current}
                   </span>
                   <span style={{ color: maColors[0] }}>均价:{trendData.trends[trendData.trends.length - 1].average}</span>
+                  {indexTrendBrief && (
+                    <span
+                      style={{ color: indexLineColor, marginLeft: 6 }}
+                      title={`${indexTrendBrief.name}分时已按个股昨收归一化叠加显示（虚线段），涨跌幅为相对指数首个点位的涨跌`}
+                    >
+                      {indexTrendBrief.name}:{indexTrendBrief.last.toFixed(2)}
+                      <span className={Utils.GetValueColor(indexTrendBrief.zdf).textClass} style={{ marginLeft: 2 }}>
+                        {indexTrendBrief.zdf >= 0 ? '+' : ''}
+                        {indexTrendBrief.zdf.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
                 </>
               )}
             </>
