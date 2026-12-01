@@ -43,7 +43,14 @@ import {
   SHORT_SCORE_SELL_MARK_COLOR,
 } from '@/helpers/shortTermScoreBacktest';
 import type { ShortScoreSignal } from '@/helpers/shortTermScoreBacktest';
-import { BuildDailyKFromTrends } from '@/helpers/stock';
+import { BuildDailyKFromTrends, GetTrendOverlayIndex } from '@/helpers/stock';
+import {
+  buildTrendIndexOverlay,
+  GetTrendIndexBrief,
+  INDEX_TREND_LINE_COLOR,
+  INDEX_TREND_SERIES_NAME,
+  TrendIndexInput,
+} from '@/helpers/trendIndex';
 import {
   ComputeEarly30Prediction,
   ComputeIntradayPattern,
@@ -95,6 +102,8 @@ interface TrendOptionParams {
   height?: number;
   /** 紧凑模式（列表模式）：隐藏时间 / 价格轴标签 */
   compact?: boolean;
+  /** 叠加的对比指数（创业板指 / 上证指数 / 深证成指），为空不叠加 */
+  indexInput?: TrendIndexInput;
 }
 
 interface KlineOptionParams {
@@ -780,7 +789,16 @@ function early30FeatureText(f: Early30Features) {
  *
  * 参考线：昨收（虚横线）+ 昨日K线的最低价 / 开盘价，方便对照今天有没有跌破昨低、高开还是低开。
  */
-function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, height, compact = false }: TrendOptionParams) {
+function buildTrendOption({
+  trends,
+  visibleCount,
+  showVolume,
+  zs,
+  prevBar,
+  height,
+  compact = false,
+  indexInput,
+}: TrendOptionParams) {
   const colors = Utils.getVariablesColor(CONST.VARIABLES);
   const upColor = colors['--increase-color'] || UP_COLOR_FALLBACK;
   const downColor = colors['--reduce-color'] || DOWN_COLOR_FALLBACK;
@@ -799,6 +817,12 @@ function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, heigh
   const vols = trends.map((t, i) =>
     i < visible ? [i, t.vol, t.current >= t.last ? 1 : -1] : null
   );
+  /**
+   * 叠加对比指数：按个股昨收归一化到价格刻度（与详情页分时图同一套口径），
+   * 回放时同样只画到「已推进到」的分钟
+   */
+  const indexOverlay = indexInput ? buildTrendIndexOverlay(trends, indexInput.trends, zs) : null;
+  const indexValues = indexOverlay ? indexOverlay.values.map((v, i) => (i < visible ? v : null)) : [];
 
   const chartHeight = Number(height) > 0 ? Number(height) : 400;
   const TOP = 6;
@@ -831,6 +855,14 @@ function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, heigh
   const prevOpen = Number(prevBar?.kp) || 0;
   const prevLow = Number(prevBar?.zd) || 0;
   const rangeValues = trends.map((t) => t.current).concat(hasAverage ? trends.map((t) => t.average) : []);
+  if (indexOverlay) {
+    // 叠加线的取值范围也要算进去，否则指数的波动可能被裁到价格区间外
+    indexOverlay.values.forEach((v) => {
+      if (typeof v === 'number') {
+        rangeValues.push(v);
+      }
+    });
+  }
   if (zs > 0) {
     rangeValues.push(zs);
   }
@@ -954,6 +986,20 @@ function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, heigh
       itemStyle: { color: (p: any) => (p.data?.[2] === -1 ? downColor : upColor) },
     });
   }
+  if (indexOverlay) {
+    // 指数叠加线：紫色虚线，压在价格线下面，避免遮挡个股走势
+    series.push({
+      name: INDEX_TREND_SERIES_NAME,
+      type: 'line',
+      data: indexValues,
+      showSymbol: false,
+      symbol: 'none',
+      connectNulls: true,
+      z: 1,
+      lineStyle: { width: 1, color: INDEX_TREND_LINE_COLOR, type: 'dashed' },
+      itemStyle: { color: INDEX_TREND_LINE_COLOR },
+    });
+  }
 
   return {
     chartHeight,
@@ -985,6 +1031,7 @@ function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, heigh
           const price = list.find((p) => p.seriesName === '价格');
           const avg = list.find((p) => p.seriesName === '均价');
           const vol = list.find((p) => p.seriesName === '成交量');
+          const indexSerie = list.find((p) => p.seriesName === INDEX_TREND_SERIES_NAME);
           const rows: string[] = [`<div style="font-weight:bold;margin-bottom:4px">${list[0].axisValue}</div>`];
           if (price) {
             const value = Number(price.data);
@@ -997,6 +1044,18 @@ function buildTrendOption({ trends, visibleCount, showVolume, zs, prevBar, heigh
           }
           if (vol && Array.isArray(vol.data)) {
             rows.push(`成交量 <b>${(Number(vol.data[1]) / 10000).toFixed(2)}万手</b>`);
+          }
+          if (indexSerie && indexOverlay) {
+            // 叠加指数取原始点位展示（图上画的是归一化后的价格刻度），涨跌幅相对指数首个点位
+            const raw = indexOverlay.raws[indexSerie.dataIndex];
+            if (typeof raw === 'number' && raw > 0) {
+              const zdf = (raw / indexOverlay.first - 1) * 100;
+              rows.push(
+                `<span style="color:${INDEX_TREND_LINE_COLOR}">${indexInput?.name || '指数'} <b>${raw.toFixed(
+                  2
+                )}</b>（较开盘 ${zdf >= 0 ? '+' : ''}${zdf.toFixed(2)}%）</span>`
+              );
+            }
           }
           return rows.join('<br/>');
         },
@@ -1257,6 +1316,14 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   const [prevTrends, setPrevTrends] = useState<Stock.TrendItem[]>([]);
   const [prevTrendLoading, setPrevTrendLoading] = useState(false);
   const [prevTrendError, setPrevTrendError] = useState('');
+  /**
+   * 分时图叠加的对比指数（创业板→创业板指 / 沪市→上证指数 / 深市→深证成指）
+   *
+   * 只在单股模式叠加：列表模式是多只股票的小图，叠加指数既看不清，又会成倍多出请求。
+   */
+  const overlayIndex = useMemo(() => (isList ? null : GetTrendOverlayIndex(secid)), [isList, secid]);
+  /** 叠加指数的分时（原始点位，图上按个股昨收归一化后再画） */
+  const [indexTrends, setIndexTrends] = useState<Stock.TrendItem[]>([]);
   /**
    * 分时日期：prev = 上一交易日（已收盘的完整分时），current = 交易基准日（训练日 / 实时当日）
    *
@@ -1566,6 +1633,66 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     };
   }, [secid, prevTrendDay, isPrevTrendView, chartMode]);
 
+  // 叠加指数的分时：与图上分时同一个交易日
+  //（昨日视图 / 训练日 → 历史分时；当日 → 实时分时，指数 secid 由取数层按数据源分流）
+  useEffect(() => {
+    if (!overlayIndex || chartMode !== 'trend') {
+      setIndexTrends([]);
+      return () => {};
+    }
+    let canceled = false;
+    setIndexTrends([]);
+    const histDay = isPrevTrendView ? prevTrendDay : trainDate ? dateKey(trainDate) : '';
+    const loader = histDay
+      ? Services.Stock.requestHistTrends(overlayIndex.secid, histDay)
+      : Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, overlayIndex.secid).then(
+          (r: any) => (r?.trends || []) as Stock.TrendItem[]
+        );
+    Promise.resolve(loader)
+      .then((list) => {
+        if (!canceled) {
+          setIndexTrends((list || []) as Stock.TrendItem[]);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      canceled = true;
+    };
+  }, [overlayIndex?.secid, chartMode, isPrevTrendView, prevTrendDay, trainDate]);
+
+  // 当日实时分时：叠加指数跟着分钟级刷新（历史分时不会变，不需要轮询）
+  useEffect(() => {
+    if (!overlayIndex || inTraining || isPrevTrendView || chartMode !== 'trend') {
+      return () => {};
+    }
+    let canceled = false;
+    const timer = window.setInterval(() => {
+      Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, overlayIndex.secid)
+        .then((r: any) => {
+          const list = (r?.trends || []) as Stock.TrendItem[];
+          if (!canceled && list.length) {
+            setIndexTrends(list);
+          }
+        })
+        .catch(() => {});
+    }, 60000);
+    return () => {
+      canceled = true;
+      window.clearInterval(timer);
+    };
+  }, [overlayIndex?.secid, inTraining, isPrevTrendView, chartMode]);
+
+  /** 叠加指数摘要：状态栏展示的点位 + 相对开盘涨跌幅 */
+  const indexTrendBrief = useMemo(
+    () => (overlayIndex ? GetTrendIndexBrief(overlayIndex.name, indexTrends) : null),
+    [overlayIndex, indexTrends]
+  );
+  /** 传给图表 option 的叠加指数（无数据时不叠加） */
+  const indexInput = useMemo<TrendIndexInput | undefined>(
+    () => (overlayIndex && indexTrends.length ? { name: overlayIndex.name, trends: indexTrends } : undefined),
+    [overlayIndex, indexTrends]
+  );
+
   /** 分时昨收：训练模式取历史分时首根的 last（该交易日 pre_close，后端已换算成与日K一致的前复权口径） */
   const trendZs = useMemo(() => {
     if (!trends.length) {
@@ -1821,6 +1948,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
             prevBar: chartPrevBar,
             height: trendHeight,
             compact: isList,
+            indexInput,
           })
         : { option: null, chartHeight: trendHeight };
     }
@@ -1849,6 +1977,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     darkMode,
     lowKey,
     isList,
+    indexInput,
   ]);
   const { ref: chartRef, chartInstance } = useResizeEchart(-1);
   useRenderEcharts(
@@ -2234,6 +2363,21 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
               ) : null}
               {!isList ? (
                 <span style={{ fontSize: 12, color: 'var(--secondary-text-color)' }}>{chartStatus}</span>
+              ) : null}
+              {!isList && indexTrendBrief ? (
+                <span
+                  style={{ fontSize: 12, color: INDEX_TREND_LINE_COLOR }}
+                  title={`${indexTrendBrief.name}分时已按个股昨收归一化叠加显示（紫虚线），涨跌幅为相对指数首个点位的涨跌`}
+                >
+                  {indexTrendBrief.name} {indexTrendBrief.last.toFixed(2)}
+                  <span
+                    className={Utils.GetValueColor(indexTrendBrief.zdf).textClass}
+                    style={{ marginLeft: 2 }}
+                  >
+                    {indexTrendBrief.zdf >= 0 ? '+' : ''}
+                    {indexTrendBrief.zdf.toFixed(2)}%
+                  </span>
+                </span>
               ) : null}
             </>
           )}

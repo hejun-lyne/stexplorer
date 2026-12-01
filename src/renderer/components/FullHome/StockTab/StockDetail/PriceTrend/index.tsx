@@ -53,6 +53,14 @@ import styles from './index.scss';
 import { Tag, Switch, Input, Select, Slider, Form } from 'antd';
 import { batch, useDispatch, useSelector } from 'react-redux';
 import { GetKlinesAndFlows } from '@/helpers/stock';
+import {
+  buildTrendIndexOverlay,
+  GetTrendIndexBrief,
+  INDEX_TREND_LINE_COLOR,
+  INDEX_TREND_SERIES_NAME,
+  TrendIndexInput,
+  TrendIndexOverlay,
+} from '@/helpers/trendIndex';
 import { getPreloadedDailyKline } from '@/helpers/klinePreload';
 import * as TrainFilter from '@/utils/trainFilter';
 import { Stock } from '@/types/stock';
@@ -427,82 +435,10 @@ function getVolSeries(data: any[]) {
     data,
   };
 }
-/** 叠加对比指数分时的线色（与价格红绿、均价蓝区分开） */
-const indexLineColor = '#8b5cf6';
-/** 叠加对比指数分时的 series 名 */
-const INDEX_SERIES_NAME = '指数';
-/** 取分时时间里的 HH:mm（兼容 "YYYY-MM-DD HH:mm" 与 "HH:mm:ss"） */
-function trendClockOf(datetime: string) {
-  const matched = String(datetime || '').match(/(\d{2}):(\d{2})/);
-  return matched ? `${matched[1]}:${matched[2]}` : '';
-}
-/** 分时图叠加的对比指数（原始分时 + 显示名） */
-interface TrendIndexInput {
-  name: string;
-  trends: Stock.TrendItem[];
-}
-interface TrendIndexOverlay {
-  /** 归一化到股票价格刻度的叠加线数据（与股票分时同一分钟轴） */
-  values: (number | null)[];
-  /** 指数原始点位（tooltip 用），缺分钟为 null */
-  raws: (number | null)[];
-  /** 指数首个点位，归一化基准 */
-  first: number;
-  /** 归一化基准价（股票昨收） */
-  base: number;
-}
-/**
- * 把指数分时归一化到股票的价格刻度并按股票分时的分钟对齐
- *
- * 归一化口径：股票昨收 ↔ 指数首个点位，即
- *   归一化值 = 股票昨收 × 指数现价 / 指数首个点位
- * 这样指数叠加线与个股价格线共用同一条昨收基准，两者的涨跌幅可以直接对照着看。
- */
-function buildTrendIndexOverlay(
-  stockTrends: Stock.TrendItem[],
-  indexTrends: Stock.TrendItem[],
-  zs: number
-): TrendIndexOverlay | null {
-  if (!stockTrends.length || !indexTrends.length) {
-    return null;
-  }
-  const firstItem = indexTrends.find((t) => Number(t.current) > 0);
-  const first = firstItem ? Number(firstItem.current) : 0;
-  if (!(first > 0)) {
-    return null;
-  }
-  const base = zs > 0 ? zs : Number(stockTrends[0]?.current) || 0;
-  if (!(base > 0)) {
-    return null;
-  }
-  const indexMap = new Map<string, number>();
-  indexTrends.forEach((t) => {
-    const clock = trendClockOf(t.datetime);
-    const current = Number(t.current);
-    if (clock && current > 0) {
-      indexMap.set(clock, current);
-    }
-  });
-  const values: (number | null)[] = [];
-  const raws: (number | null)[] = [];
-  let lastValue: number | null = null;
-  stockTrends.forEach((t) => {
-    const current = indexMap.get(trendClockOf(t.datetime));
-    if (current) {
-      lastValue = Number(((base * current) / first).toFixed(3));
-      values.push(lastValue);
-      raws.push(current);
-    } else {
-      // 指数该分钟无数据（停牌 / 无成交）时沿用上一分钟，避免叠加线断开
-      values.push(lastValue);
-      raws.push(null);
-    }
-  });
-  return { values, raws, first, base };
-}
+/** 叠加对比指数的分时线（归一化数据已在 helpers/trendIndex 里算好） */
 function getIndexSeries(overlay: TrendIndexOverlay) {
   return {
-    name: INDEX_SERIES_NAME,
+    name: INDEX_TREND_SERIES_NAME,
     stype: 'idx',
     type: 'line',
     data: overlay.values,
@@ -513,11 +449,11 @@ function getIndexSeries(overlay: TrendIndexOverlay) {
     z: 3,
     lineStyle: {
       width: 1,
-      color: indexLineColor,
+      color: INDEX_TREND_LINE_COLOR,
       type: 'dashed',
     },
     itemStyle: {
-      color: indexLineColor,
+      color: INDEX_TREND_LINE_COLOR,
     },
   };
 }
@@ -981,12 +917,12 @@ function tChartTipFormatter(zs: number, indexOverlay?: (TrendIndexOverlay & { na
         text += `<div style="display: flex; justify-content: space-between;"><span>成交量:</span><span>${
           (p.data[1] / 10000).toFixed(2) + '万手'
         }</span></div>`;
-      } else if (p.seriesName == INDEX_SERIES_NAME && indexOverlay) {
+      } else if (p.seriesName == INDEX_TREND_SERIES_NAME && indexOverlay) {
         // 叠加指数：点位取原始值，涨跌幅相对指数首个点位（与叠加线的归一化口径一致）
         const raw = indexOverlay.raws[p.dataIndex];
         if (typeof raw === 'number' && raw > 0) {
           const zdf = (raw / indexOverlay.first - 1) * 100;
-          text += `<div style="display: flex; justify-content: space-between; color: ${indexLineColor};"><span>${
+          text += `<div style="display: flex; justify-content: space-between; color: ${INDEX_TREND_LINE_COLOR};"><span>${
             indexOverlay.name
           }:</span><span>${raw.toFixed(2)}</span></div>`;
           text += `<div style="display: flex; justify-content: space-between;" class="${
@@ -2186,22 +2122,10 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       updateTrendsOption({ trends });
     }, [trendIndexInput]);
     /** 分时图头部的叠加指数摘要（末点位 + 相对首个点位的涨跌幅） */
-    const indexTrendBrief = useMemo(() => {
-      if (!overlayIndex || !trendIndexInput) {
-        return null;
-      }
-      const valid = trendIndexInput.trends.filter((t) => Number(t.current) > 0);
-      if (!valid.length) {
-        return null;
-      }
-      const first = Number(valid[0].current);
-      const last = Number(valid[valid.length - 1].current);
-      return {
-        name: overlayIndex.name,
-        last,
-        zdf: first > 0 ? (last / first - 1) * 100 : 0,
-      };
-    }, [overlayIndex, trendIndexInput]);
+    const indexTrendBrief = useMemo(
+      () => (overlayIndex && trendIndexInput ? GetTrendIndexBrief(overlayIndex.name, trendIndexInput.trends) : null),
+      [overlayIndex, trendIndexInput]
+    );
     const [bankuais, setBankuais] = useState<Stock.BanKuai[]>([]);
     const [currentBK, setCurrentBK] = useState<string | null>(null);
     const { run: runGetBankuais } = useRequest(Services.Stock.GetStockBankuaisFromEastmoney, {
@@ -3966,7 +3890,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
                   <span style={{ color: maColors[0] }}>均价:{trendData.trends[trendData.trends.length - 1].average}</span>
                   {indexTrendBrief && (
                     <span
-                      style={{ color: indexLineColor, marginLeft: 6 }}
+                      style={{ color: INDEX_TREND_LINE_COLOR, marginLeft: 6 }}
                       title={`${indexTrendBrief.name}分时已按个股昨收归一化叠加显示（虚线段），涨跌幅为相对指数首个点位的涨跌`}
                     >
                       {indexTrendBrief.name}:{indexTrendBrief.last.toFixed(2)}
