@@ -818,7 +818,7 @@ function buildTrendOption({
     i < visible ? [i, t.vol, t.current >= t.last ? 1 : -1] : null
   );
   /**
-   * 叠加对比指数：按个股昨收归一化到价格刻度（与详情页分时图同一套口径），
+   * 叠加对比指数：按个股分时起点（开盘价）同价归一化到价格刻度（与详情页分时图同一套口径），
    * 回放时同样只画到「已推进到」的分钟
    */
   const indexOverlay = indexInput ? buildTrendIndexOverlay(trends, indexInput.trends, zs) : null;
@@ -1046,7 +1046,7 @@ function buildTrendOption({
             rows.push(`成交量 <b>${(Number(vol.data[1]) / 10000).toFixed(2)}万手</b>`);
           }
           if (indexSerie && indexOverlay) {
-            // 叠加指数取原始点位展示（图上画的是归一化后的价格刻度），涨跌幅相对指数首个点位
+            // 叠加指数取原始点位展示（图上画的是归一化后的价格刻度），涨跌幅相对指数起点
             const raw = indexOverlay.raws[indexSerie.dataIndex];
             if (typeof raw === 'number' && raw > 0) {
               const zdf = (raw / indexOverlay.first - 1) * 100;
@@ -1322,7 +1322,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
    * 只在单股模式叠加：列表模式是多只股票的小图，叠加指数既看不清，又会成倍多出请求。
    */
   const overlayIndex = useMemo(() => (isList ? null : GetTrendOverlayIndex(secid)), [isList, secid]);
-  /** 叠加指数的分时（原始点位，图上按个股昨收归一化后再画） */
+  /** 叠加指数的分时（原始点位，图上按股票分时起点同价归一化后再画） */
   const [indexTrends, setIndexTrends] = useState<Stock.TrendItem[]>([]);
   /**
    * 分时日期：prev = 上一交易日（已收盘的完整分时），current = 交易基准日（训练日 / 实时当日）
@@ -2367,7 +2367,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
               {!isList && indexTrendBrief ? (
                 <span
                   style={{ fontSize: 12, color: INDEX_TREND_LINE_COLOR }}
-                  title={`${indexTrendBrief.name}分时已按个股昨收归一化叠加显示（紫虚线），涨跌幅为相对指数首个点位的涨跌`}
+                  title={`${indexTrendBrief.name}分时已按股票分时起点（开盘价）同价归一化叠加显示（紫虚线），涨跌幅为相对指数起点的涨跌`}
                 >
                   {indexTrendBrief.name} {indexTrendBrief.last.toFixed(2)}
                   <span

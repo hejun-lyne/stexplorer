@@ -167,9 +167,52 @@ export async function SearchFromEastmoney(keyword: string) {
   }
 }
 
-export async function GetTrendFromEastmoney(secid: string, zs?: number) {
+/**
+ * 当日实时分时是否优先走腾讯分钟接口。
+ *
+ * tushare_api.py::get_stock_trend 已对 A 股个股/指数优先调用腾讯分钟接口；
+ * 训练日、历史交易日、板块与港股仍保持原有链路，避免引入未来数据或改变口径。
+ */
+function shouldUseTencentMinuteTrend(secid: string, ignoreTrain: boolean): boolean {
+  if (TrainFilter.GetTrainToDate() && !ignoreTrain) {
+    return false;
+  }
+  const id = String(secid || '');
+  if (IsBoardSecid(id)) {
+    return false;
+  }
+  // 上证指数、深证成指、创业板指、中证/国证指数等同样由腾讯分钟接口提供分时
+  if (Helpers.Stock.IsIndexSecid(id)) {
+    return true;
+  }
+  const code = id.split('.').pop() || '';
+  if (!/^\d{6}$/.test(code)) {
+    return false;
+  }
+  const stockType = Helpers.Stock.GetStockType(id) as Enums.StockMarketType;
+  return stockType === Enums.StockMarketType.AB;
+}
+
+/** 读取腾讯分钟分时；非忽略训练场景沿用现有训练日截断口径 */
+async function getTrendFromTencentMinute(secid: string, ignoreTrain: boolean) {
+  const r = await TushareAPI.GetTrendFromTushare(secid);
+  return {
+    ...r,
+    trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends),
+  };
+}
+
+export async function GetTrendFromEastmoney(secid: string, zs?: number, preferTencentMinute = true) {
   // 详情页「忽略训练」：该股票取真实最新分时，不做训练日截断
   const ignoreTrain = TrainFilter.IsIgnoreTrain(secid);
+  // 当日分时（尤其是交易时段）统一优先走腾讯分钟接口，东财 trends2 在部分网络下不可用
+  if (preferTencentMinute && shouldUseTencentMinuteTrend(secid, ignoreTrain)) {
+    const tencent = await getTrendFromTencentMinute(secid, ignoreTrain);
+    if (tencent.trends.length) {
+      return tencent;
+    }
+    console.debug('[trend] 腾讯分钟接口无数据，回落原分时链路:', secid);
+  }
   if (usePythonDataSource()) {
     const source = getCurrentDataSource();
     // 训练模式：python 数据源的分时同样按当前训练日期截断
@@ -4821,18 +4864,20 @@ export async function GetTrendFromDataSource(source: Enums.FundApiType, secid: s
     const r = await AkshareAPI.GetTrendFromAkshare(secid);
     return { ...r, trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends) };
   }
-  if (source === Enums.FundApiType.Eastmoney) {
-    return GetTrendFromEastmoney(secid);
-  }
   /**
-   * 指数（上证指数 / 深证成指 / 创业板指 …）在 Tushare 数据源下必须走 tushare 链：
-   * 下面「默认 Akshare」的兜底不看数据源，而 akshare 链的指数分时依赖 python 侧的
-   * 东财 trends2 请求（易被断连 RemoteDisconnected），Tushare 侧则走腾讯分钟接口。
-   * 个股仍沿用原链路，避免改变现有的分时口径。
+   * 当日实时分时（A 股个股、指数）统一优先走腾讯分钟接口。
+   * 无论界面选择哪个数据源，交易时段都应使用腾讯分钟数据；腾讯不可用时再回落到原数据源链路。
    */
-  if (source === Enums.FundApiType.Tushare && Helpers.Stock.IsIndexSecid(secid)) {
-    const r = await TushareAPI.GetTrendFromTushare(secid);
-    return { ...r, trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends) };
+  if (shouldUseTencentMinuteTrend(secid, ignoreTrain)) {
+    const tencent = await getTrendFromTencentMinute(secid, ignoreTrain);
+    if (tencent.trends.length) {
+      return tencent;
+    }
+    console.debug('[trend] 腾讯分钟接口无数据，回落数据源链路:', secid, source);
+  }
+  if (source === Enums.FundApiType.Eastmoney) {
+    // 上面已经尝试过腾讯，这里只走东财/原 python 源，避免重复请求
+    return GetTrendFromEastmoney(secid, undefined, false);
   }
   // if (source === Enums.FundApiType.Tushare) {
   //   return TushareAPI.GetTrendFromTushare(secid);

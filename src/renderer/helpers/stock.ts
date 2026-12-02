@@ -1964,8 +1964,8 @@ export function GetTrendOverlayIndex(secid: string): { secid: string; name: stri
   if (!/^\d{6}$/.test(code)) {
     return null;
   }
-  // 指数自身（沪市指数 1.000xxx / 深市指数 0.399xxx）不再叠加对比指数
-  if ((market === '1' && /^000/.test(code)) || (market === '0' && /^399/.test(code))) {
+  // 当前标的本身就是指数（含中证/国证/板块等所有指数口径）时不再叠加对比指数
+  if (IsIndexSecid(id)) {
     return null;
   }
   if (market !== '0' && market !== '1') {

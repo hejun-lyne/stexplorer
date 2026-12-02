@@ -918,7 +918,7 @@ function tChartTipFormatter(zs: number, indexOverlay?: (TrendIndexOverlay & { na
           (p.data[1] / 10000).toFixed(2) + '万手'
         }</span></div>`;
       } else if (p.seriesName == INDEX_TREND_SERIES_NAME && indexOverlay) {
-        // 叠加指数：点位取原始值，涨跌幅相对指数首个点位（与叠加线的归一化口径一致）
+        // 叠加指数：点位取原始值，涨跌幅相对指数起点（与叠加线的归一化口径一致）
         const raw = indexOverlay.raws[p.dataIndex];
         if (typeof raw === 'number' && raw > 0) {
           const zdf = (raw / indexOverlay.first - 1) * 100;
@@ -1790,7 +1790,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
      * 非 A 股、指数自身不叠加
      */
     const overlayIndex = useMemo(() => Helpers.Stock.GetTrendOverlayIndex(secid), [secid]);
-    /** 实时指数分时（原始点位，展示时按个股昨收归一化） */
+    /** 实时指数分时（原始点位，展示时与股票分时起点同价归一化） */
     const [indexTrends, setIndexTrends] = useState<Stock.TrendItem[]>([]);
     /** 训练日指数分时的完整序列，按共享训练时钟截断后再上图 */
     const [trainIndexTrendsRaw, setTrainIndexTrendsRaw] = useState<Stock.TrendItem[]>([]);
@@ -3891,7 +3891,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
                   {indexTrendBrief && (
                     <span
                       style={{ color: INDEX_TREND_LINE_COLOR, marginLeft: 6 }}
-                      title={`${indexTrendBrief.name}分时已按个股昨收归一化叠加显示（虚线段），涨跌幅为相对指数首个点位的涨跌`}
+                      title={`${indexTrendBrief.name}分时已按股票分时起点（开盘价）同价归一化叠加显示（虚线段），涨跌幅为相对指数起点的涨跌`}
                     >
                       {indexTrendBrief.name}:{indexTrendBrief.last.toFixed(2)}
                       <span className={Utils.GetValueColor(indexTrendBrief.zdf).textClass} style={{ marginLeft: 2 }}>

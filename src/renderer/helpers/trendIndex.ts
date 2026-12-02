@@ -23,9 +23,9 @@ export interface TrendIndexOverlay {
   values: (number | null)[];
   /** 指数原始点位（tooltip 用），缺分钟为 null */
   raws: (number | null)[];
-  /** 指数首个点位，归一化基准 */
+  /** 指数分时起点的点位，归一化基准 */
   first: number;
-  /** 归一化基准价（股票昨收） */
+  /** 归一化基准价（股票分时首根价格，即开盘价） */
   base: number;
 }
 
@@ -38,13 +38,13 @@ export function trendClockOf(datetime?: string) {
 /**
  * 把指数分时归一化到股票的价格刻度并按股票分时的分钟对齐
  *
- * 归一化口径：股票昨收 ↔ 指数首个点位，即
- *   归一化值 = 股票昨收 × 指数现价 / 指数首个点位
- * 这样指数叠加线与个股价格线共用同一条昨收基准，两者的涨跌幅可以直接对照着看。
+ * 归一化口径：股票分时起点（开盘价）↔ 指数分时起点（首个有效点位），即
+ *   归一化值 = 股票开盘价 × 指数现价 / 指数开盘点位
+ * 这样两条分时线从同一价格起步，之后按相对开盘的涨跌幅对照。
  *
  * @param stockTrends 股票分时（图的 x 轴，决定点数与顺序）
  * @param indexTrends 指数分时（原始点位）
- * @param zs 股票昨收（涨跌基准），<=0 时退回股票首根价格
+ * @param zs 股票昨收（保留参数兼容调用方；仅在分时首价无效时兜底）
  */
 export function buildTrendIndexOverlay(
   stockTrends: Stock.TrendItem[],
@@ -54,12 +54,9 @@ export function buildTrendIndexOverlay(
   if (!stockTrends.length || !indexTrends.length) {
     return null;
   }
-  const firstItem = indexTrends.find((t) => Number(t.current) > 0);
-  const first = firstItem ? Number(firstItem.current) : 0;
-  if (!(first > 0)) {
-    return null;
-  }
-  const base = zs > 0 ? zs : Number(stockTrends[0]?.current) || 0;
+  // 股票分时首根有效价 = 开盘价（分时起点），与指数起点对齐
+  const stockFirst = stockTrends.find((t) => Number(t.current) > 0);
+  const base = Number(stockFirst?.current) || (zs > 0 ? zs : 0);
   if (!(base > 0)) {
     return null;
   }
@@ -71,9 +68,16 @@ export function buildTrendIndexOverlay(
       indexMap.set(clock, current);
     }
   });
+  // 指数起点取「股票首点同一分钟」的点位；该分钟指数缺数据时退回指数首根有效点位。
+  // 这样 normalized(股票首点) = 股票开盘价，两条线严格同点起步，不会在下一分钟跳变。
+  const stockFirstClock = trendClockOf(stockFirst?.datetime);
+  const first = (stockFirstClock ? indexMap.get(stockFirstClock) : undefined) || indexMap.values().next().value || 0;
+  if (!(first > 0)) {
+    return null;
+  }
   const values: (number | null)[] = [];
   const raws: (number | null)[] = [];
-  let lastValue: number | null = null;
+  let lastValue: number | null = base;
   stockTrends.forEach((t) => {
     const current = indexMap.get(trendClockOf(t.datetime));
     if (current) {
