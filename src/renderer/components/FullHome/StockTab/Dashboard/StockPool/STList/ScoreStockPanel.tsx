@@ -1487,9 +1487,14 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   /** 分时数据实际所属的训练日（非训练模式为空）：分时的 datetime 只有 "HH:MM:SS" 取不到日期，
    *  只能在加载成功时记录「这份分时是为哪个训练日取的」，避免训练日切换瞬间拿旧分时冒充新训练日 */
   const trendsDayRef = useRef('');
+  /** 个股分时先落地，再加载叠加指数；指数失败不影响当前股票分时 */
+  const [stockTrendReady, setStockTrendReady] = useState(false);
+  const stockTrendReadyRef = useRef(false);
   useEffect(() => {
     let canceled = false;
     trendsDayRef.current = '';
+    stockTrendReadyRef.current = false;
+    setStockTrendReady(false);
     setTrends([]);
     setTrendError('');
     setTrendLoading(true);
@@ -1503,6 +1508,11 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
         if (!canceled) {
           trendsDayRef.current = trainDate || '';
           setTrends(list || []);
+          // 实时分时已经落地：此时才允许加载叠加指数，避免指数失败抢占/阻塞取数链
+          if (!trainDate && !stockTrendReadyRef.current && (list || []).length) {
+            stockTrendReadyRef.current = true;
+            setStockTrendReady(true);
+          }
         }
       })
       .catch((e: any) => {
@@ -1643,9 +1653,13 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     let canceled = false;
     setIndexTrends([]);
     const histDay = isPrevTrendView ? prevTrendDay : trainDate ? dateKey(trainDate) : '';
+    if (!histDay && !stockTrendReady) {
+      // 当日分时先显示当前股票；个股分时到达后本 effect 会再跑一次
+      return () => {};
+    }
     const loader = histDay
       ? Services.Stock.requestHistTrends(overlayIndex.secid, histDay)
-      : Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, overlayIndex.secid).then(
+      : Promise.resolve().then(() => Services.Stock.GetOverlayIndexTrend(overlayIndex.secid)).then(
           (r: any) => (r?.trends || []) as Stock.TrendItem[]
         );
     Promise.resolve(loader)
@@ -1658,7 +1672,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     return () => {
       canceled = true;
     };
-  }, [overlayIndex?.secid, chartMode, isPrevTrendView, prevTrendDay, trainDate]);
+  }, [overlayIndex?.secid, chartMode, isPrevTrendView, prevTrendDay, trainDate, stockTrendReady]);
 
   // 当日实时分时：叠加指数跟着分钟级刷新（历史分时不会变，不需要轮询）
   useEffect(() => {
@@ -1667,7 +1681,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     }
     let canceled = false;
     const timer = window.setInterval(() => {
-      Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, overlayIndex.secid)
+      Services.Stock.GetOverlayIndexTrend(overlayIndex.secid)
         .then((r: any) => {
           const list = (r?.trends || []) as Stock.TrendItem[];
           if (!canceled && list.length) {

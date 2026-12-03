@@ -216,7 +216,7 @@ const StockPool: React.FC<StockPoolProps> = ({ onOpenStock, onOpenUrl }) => {
           />
         </Tabs.TabPane>
         <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>涨停股票</span>} key={'ztlist'}>
-          <ZTList onOpenStock={onOpenStock} active={activeKey === 'ztlist'} industries={industries} />
+          <ZTList onOpenStock={onOpenStock} active={activeKey === 'ztlist'} industries={industries} onOpenUrl={onOpenUrl} />
         </Tabs.TabPane>
         <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>强势股票</span>} key={'qslist'}>
           <QSList onOpenStock={onOpenStock} active={activeKey === 'qslist'} industries={industries} />

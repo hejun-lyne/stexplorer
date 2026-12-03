@@ -195,11 +195,27 @@ function shouldUseTencentMinuteTrend(secid: string, ignoreTrain: boolean): boole
 
 /** 读取腾讯分钟分时；非忽略训练场景沿用现有训练日截断口径 */
 async function getTrendFromTencentMinute(secid: string, ignoreTrain: boolean) {
-  const r = await TushareAPI.GetTrendFromTushare(secid);
+  // 腾讯只是优先通道，失败还会回落原链路，不在失败时刷错误日志
+  const r = await TushareAPI.GetTrendFromTushare(secid, true);
   return {
     ...r,
     trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends),
   };
+}
+
+/**
+ * 叠加指数专用分时：只调用腾讯分钟接口，失败时静默返回空。
+ *
+ * 指数叠加只是辅助信息，不能因为腾讯/东财偶发返回非 JSON 就刷错误日志，
+ * 更不能回落到其它链路反复请求而阻塞当前股票分时的展示。
+ */
+export async function GetOverlayIndexTrend(secid: string): Promise<{ secid: string; trends: Stock.TrendItem[] }> {
+  try {
+    const r = await TushareAPI.GetTrendFromTushare(secid, true);
+    return { secid, trends: r?.trends || [] };
+  } catch {
+    return { secid, trends: [] };
+  }
 }
 
 export async function GetTrendFromEastmoney(secid: string, zs?: number, preferTencentMinute = true) {

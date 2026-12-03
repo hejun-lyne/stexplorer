@@ -302,8 +302,9 @@ function logError(error: any, method: string, extraInfo?: string) {
 async function callTushare(
   method: string,
   params: Record<string, any> = {},
-  options?: { ignoreTrain?: boolean }
+  options?: { ignoreTrain?: boolean; silent?: boolean }
 ): Promise<any> {
+  const silent = !!options?.silent;
   try {
     const token = store.getState().setting?.systemSetting?.tushareTokenSetting || '';
     // 详情页「忽略训练」：本次请求的单只股票命中登记时，同样绕过训练过滤
@@ -338,7 +339,7 @@ async function callTushare(
           const isEmptyResult = Array.isArray(parsed)
             ? parsed.length === 0
             : !!(parsed && typeof parsed === 'object' && parsed.error);
-          if (isEmptyResult) {
+          if (isEmptyResult && !silent) {
             const diagnosis = (result as string[])
               .filter((l) => {
                 const s = String(l || '').trim();
@@ -369,7 +370,9 @@ async function callTushare(
     }
     return result;
   } catch (error) {
-    logError(error, method);
+    if (!silent) {
+      logError(error, method);
+    }
     throw error;
   }
 }
@@ -761,11 +764,13 @@ export async function BatchGetKFromTushare(
  * 
  * tushare 免费版无分时数据接口，使用新浪财经分时代用
  */
-export async function GetTrendFromTushare(secid: string): Promise<{ secid: string, trends: Stock.TrendItem[] }> {
+export async function GetTrendFromTushare(secid: string, silent = false): Promise<{ secid: string, trends: Stock.TrendItem[] }> {
   try {
-    const result = await callTushare('get_stock_trend', { secid });
+    const result = await callTushare('get_stock_trend', { secid }, { silent });
     if (result.error) {
-      console.error('获取分时数据失败:', result.error);
+      if (!silent) {
+        console.error('获取分时数据失败:', result.error);
+      }
       return { secid, trends: [] };
     }
     
@@ -773,7 +778,9 @@ export async function GetTrendFromTushare(secid: string): Promise<{ secid: strin
 
     return { secid, trends };
   } catch (error) {
-    logError(error, 'GetTrendFromTushare', '获取分时走势失败');
+    if (!silent) {
+      logError(error, 'GetTrendFromTushare', '获取分时走势失败');
+    }
     return { secid, trends: [] };
   }
 }

@@ -1767,6 +1767,9 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
     // 使用 ref 保存最新的 trendData，避免 useThrottleFn 闭包过期问题
     const trendDataRef = useRef(trendData);
     trendDataRef.current = trendData;
+    // 个股分时先落地，再启动叠加指数分时；指数失败不影响个股分时展示
+    const [stockTrendReady, setStockTrendReady] = useState(false);
+    const stockTrendReadyRef = useRef(false);
     /**
      * 训练日「完整」分时（未按时刻截断）
      *
@@ -1916,6 +1919,11 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         if (trainActiveRef.current) {
           return;
         }
+        // 个股分时已经到达（请求返回或长连接推送），此时才允许加载叠加指数
+        if (!stockTrendReadyRef.current) {
+          stockTrendReadyRef.current = true;
+          setStockTrendReady(true);
+        }
         // 使用 ref 获取最新分时数据，避免 useThrottleFn 闭包过期导致重复拼接
         const currentTrends = trendDataRef.current.trends;
         let trends: Stock.TrendItem[] = [];
@@ -2051,8 +2059,8 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       },
       cacheKey: `GetStockTrendsAndFlows/${secid}${trainCacheSuffix}`,
     });
-    /** 叠加对比指数的实时分时（同一条取数链，指数 secid 由后端走指数分时接口） */
-    const { run: runGetIndexTrends } = useRequest(Services.Stock.GetTrendFromDataSource, {
+    /** 叠加对比指数的实时分时：独立静默链路，失败只影响叠加线，不影响个股分时 */
+    const { run: runGetIndexTrends } = useRequest(Services.Stock.GetOverlayIndexTrend, {
       manual: true,
       onSuccess: (data: any) => setIndexTrends((data?.trends || []) as Stock.TrendItem[]),
     });
@@ -2071,7 +2079,11 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       setIndexTrends([]);
       setTrainIndexTrendsRaw([]);
       setHistIndexTrends([]);
-    }, [overlayIndex?.secid]);
+      // 若新股票已带缓存分时，视为个股分时已就绪，避免叠加指数永远不加载
+      const ready = trendData.trends.length > 0;
+      stockTrendReadyRef.current = ready;
+      setStockTrendReady(ready);
+    }, [overlayIndex?.secid, secid]);
     useEffect(() => {
       if (!overlayIndex) {
         setIndexTrends([]);
@@ -2092,8 +2104,13 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         // 回测 / 历史交易日：不覆盖实时指数分时，历史交易日的指数由下方 effect 单独取
         return;
       }
-      runGetIndexTrends(kLineApiSourceSetting, overlayIndex.secid);
-    }, [overlayIndex?.secid, secid, active, trainActive, trainDate, backtestDate, viewingHistTrend, kLineApiSourceSetting]);
+      // 先让当前股票的分时上屏，再异步加载指数叠加；指数失败不会阻塞个股分时
+      if (!stockTrendReady) {
+        return;
+      }
+      const timer = window.setTimeout(() => runGetIndexTrends(overlayIndex.secid), 0);
+      return () => window.clearTimeout(timer);
+    }, [overlayIndex?.secid, secid, active, trainActive, trainDate, backtestDate, viewingHistTrend, stockTrendReady]);
     useEffect(() => {
       if (!overlayIndex || !active || !viewingHistTrend) {
         setHistIndexTrends([]);
@@ -2107,7 +2124,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         if (!overlayIndex) {
           return;
         }
-        runGetIndexTrends(kLineApiSourceSetting, overlayIndex.secid);
+        runGetIndexTrends(overlayIndex.secid);
       },
       active && !trainActive && !backtestDate && !viewingHistTrend && Utils.JudgeWorkDayTime(new Date().getTime())
         ? 60 * 1000

@@ -229,6 +229,21 @@ const STRONG_POOL_SECID = '__STRONG_POOL__';
 const isStrongPoolSecid = (secid: string): boolean => secid === STRONG_POOL_SECID;
 
 /**
+ * 「选择板块」下拉里的虚拟板块：涨停股票
+ *
+ * 与「涨停股票」tab（ZTList）同源，直接取东财涨停池 getTopicZTPool。
+ */
+const ZT_POOL_SECID = '__ZT_POOL__';
+
+/** 与 ZTList 相同的东财涨停池接口，一次取足够多的记录，避免虚拟板块只显示第一页 */
+const ZT_POOL_PAGE_SIZE = 500;
+
+const isZTPoolSecid = (secid: string): boolean => secid === ZT_POOL_SECID;
+
+/** 虚拟板块（强势股 / 涨停股票）：都不属于真实板块指数，不做板块成分股请求 */
+const isVirtualPoolSecid = (secid: string): boolean => isStrongPoolSecid(secid) || isZTPoolSecid(secid);
+
+/**
  * 强势股池行 → 列表行
  *
  * 股票列表会直接 `.toFixed` 这些字段（zx / zdd / zdf / lt / hsl），所以必须给数字，
@@ -260,6 +275,36 @@ const strongPoolToDetail = (s: Helpers.Stock.StrongPoolStock): Stock.DetailItem 
     lb: 0,
     hybk: s.hybk ? { code: '', name: s.hybk } : undefined,
     ...(watchlist ? { watchlist } : {}),
+  } as unknown as Stock.DetailItem;
+};
+
+/**
+ * 涨停池行（ZTList 同源）→ 列表行
+ *
+ * ZTItem 的价格是 ×1000 的整数、市值是元；DetailItem 要求现价是元、市值单位是亿元。
+ */
+const ztPoolToDetail = (s: Stock.ZTItem): Stock.DetailItem => {
+  const zx = Number(s.zx) / 1000 || 0;
+  const zdf = Number(s.zdf) || 0;
+  const preClose = zdf === -100 ? 0 : zx / (1 + zdf / 100);
+  return {
+    // 保留涨停池派生信息，列表/评分可按需读取；下面统一覆盖 DetailItem 通用字段
+    ...(s as any),
+    secid: s.secid,
+    code: s.code,
+    name: s.name,
+    market: Number(s.market) || 0,
+    bk: '',
+    zx,
+    zdf,
+    zdd: zx - preClose,
+    hsl: Number(s.hsl) || 0,
+    lt: Number(s.ltsz) / 100000000 || 0,
+    sz: Number(s.zsz) / 100000000 || 0,
+    cje: 0,
+    cjl: 0,
+    lb: 0,
+    hybk: s.hybk ? { code: '', name: s.hybk } : undefined,
   } as unknown as Stock.DetailItem;
 };
 
@@ -793,8 +838,8 @@ const STList: React.FC<STListProps> = ({
   }, [selectedSecids, themeBoardSecids, conceptBoardSecids, styleBoardSecids]);
   const effectiveSecidsRef = React.useRef<string[]>([]);
   effectiveSecidsRef.current = effectiveSecids;
-  /** 只选中「强势股」虚拟板块时为 true：整池都是强势股，不需要再逐只打标签；与真实板块混选时仍要打 */
-  const isStrongPoolBoard = effectiveSecids.length > 0 && effectiveSecids.every(isStrongPoolSecid);
+  /** 只选中「强势股 / 涨停股票」虚拟板块时为 true：整池已有明确标签，不需要再逐只打强势标签 */
+  const isVirtualPoolBoard = effectiveSecids.length > 0 && effectiveSecids.every(isVirtualPoolSecid);
   /** 只有当前在看「强势股」虚拟板块时才标记风向标（其它板块的成分股不适用） */
   const activeWindVane = React.useMemo(
     () => (effectiveSecids.indexOf(STRONG_POOL_SECID) >= 0 ? windVane : null),
@@ -856,8 +901,8 @@ const STList: React.FC<STListProps> = ({
     const meta: Record<string, { code: string; name: string }> = {};
     // 用展开后的板块列表：伪选项「只看题材」不是真实板块，不能算出 code
     effectiveSecids.forEach((sid) => {
-      // 虚拟板块「强势股」没有真实板块指数，不能拿去做「板块维度」评分
-      if (isStrongPoolSecid(sid)) {
+      // 虚拟板块（强势股 / 涨停股票）没有真实板块指数，不能拿去做「板块维度」评分
+      if (isVirtualPoolSecid(sid)) {
         return;
       }
       const found = all.find((b) => b.secid === sid);
@@ -1354,14 +1399,14 @@ const STList: React.FC<STListProps> = ({
   /** 同一交易日只加载一次；先看强势股板块再切到普通板块、或训练日变化时重新加载 */
   const strongTagDate = trainDay || dayjs().format('YYYYMMDD');
   useEffect(() => {
-    if (isStrongPoolBoard || strongTagLoadedDateRef.current === strongTagDate) {
+    if (isVirtualPoolBoard || strongTagLoadedDateRef.current === strongTagDate) {
       return;
     }
     strongTagLoadedDateRef.current = strongTagDate;
     strongTagDateRef.current = strongTagDate;
     setStrongTagByCode({});
     runLoadStrongTags(strongTagDate);
-  }, [isStrongPoolBoard, strongTagDate, runLoadStrongTags]);
+  }, [isVirtualPoolBoard, strongTagDate, runLoadStrongTags]);
 
   /**
    * 虚拟板块「强势股」的取数
@@ -1408,6 +1453,45 @@ const STList: React.FC<STListProps> = ({
   });
 
   /**
+   * 虚拟板块「涨停股票」的取数（与「涨停股票」tab / ZTList 同源）
+   *
+   * 按交易日整份拉取东财涨停池；训练模式用训练日，非训练模式用当天。
+   */
+  const ztPoolDateRef = React.useRef('');
+  const { run: runGetZTPool } = useRequest(Services.Stock.GeZTStocks, {
+    throwOnError: true,
+    manual: true,
+    onError: () => {
+      delete refreshingBoardsRef.current[ZT_POOL_SECID];
+    },
+    onSuccess: (data, params) => {
+      delete refreshingBoardsRef.current[ZT_POOL_SECID];
+      const requested = String((params as any)?.[1] || '');
+      if (requested && requested !== ztPoolDateRef.current) {
+        // 训练日/日期已经切走：这一份属于上一日，丢弃
+        return;
+      }
+      const fetched = (((data as any)?.arr || []) as Stock.ZTItem[]).map(ztPoolToDetail);
+      if (fetched.length) {
+        boardStocksCacheRef.current[ZT_POOL_SECID] = fetched;
+      } else if (!boardStocksCacheRef.current[ZT_POOL_SECID]) {
+        boardStocksCacheRef.current[ZT_POOL_SECID] = [];
+        message.warning({
+          content: `涨停股票池 ${requested || '当日'} 没有数据，请检查日期或稍后重试。`,
+          duration: 5,
+        });
+      }
+      if (effectiveSecidsRef.current.indexOf(ZT_POOL_SECID) === -1) {
+        return;
+      }
+      rebuildStocksFromBoards();
+      if (klineFilterActive) {
+        scheduleKlineFilter();
+      }
+    },
+  });
+
+  /**
    * 「排除科创板+北交所」「市值区间」后的板块股票池
    *
    * 选股漏斗各步（龙头识别 / 排雷 / 择时 / 主力建仓）、K线过滤、列表展示与评分池
@@ -1415,11 +1499,12 @@ const STList: React.FC<STListProps> = ({
    */
   const poolStocks = React.useMemo(() => {
     let list = excludeStarBse ? stocks.filter((s) => !isStarOrBseCode(s.code)) : stocks;
-    if (marketCapFilterEnabled) {
+    // 虚拟板块（强势股 / 涨停股票）以池子原样为准，不用默认市值区间再裁一遍
+    if (marketCapFilterEnabled && !isVirtualPoolBoard) {
       list = list.filter((s) => inMarketCapRange(s, marketCapRange.min, marketCapRange.max));
     }
     return list;
-  }, [stocks, excludeStarBse, marketCapFilterEnabled, marketCapRange]);
+  }, [stocks, excludeStarBse, marketCapFilterEnabled, marketCapRange, isVirtualPoolBoard]);
 
   /**
    * 股票代码 -> 流通市值（亿元）：短线评分结果列表「流通市值」列的数据源
@@ -1569,7 +1654,12 @@ const STList: React.FC<STListProps> = ({
         if (!s) {
           return;
         }
-        if (isStrongPoolSecid(s)) {
+        if (isZTPoolSecid(s)) {
+          // 虚拟板块「涨停股票」：与 ZTList 同源，按交易日整份拉取东财涨停池
+          const poolDate = date || dayjs().format('YYYYMMDD');
+          ztPoolDateRef.current = poolDate;
+          runGetZTPool(ZT_POOL_PAGE_SIZE, poolDate);
+        } else if (isStrongPoolSecid(s)) {
           // 虚拟板块「强势股」：与「强势股票」tab 的默认查询同口径——
           // 显式日期（训练日 / 今天）、不读 QSList 备份、不自动回退到前一交易日或 Tushare 重建，
           // 否则这里会看到早上/昨天的池子，而 tab 页面刷新后是最新东财池。
@@ -1586,7 +1676,7 @@ const STList: React.FC<STListProps> = ({
         }
       });
     },
-    [ontrain, trainDay, kLineApiSourceSetting, bktype, runGetIndustryStocks, runGetStocks, runGetStrongPool]
+    [ontrain, trainDay, kLineApiSourceSetting, bktype, runGetIndustryStocks, runGetStocks, runGetStrongPool, runGetZTPool]
   );
 
   /**
@@ -1708,11 +1798,11 @@ const STList: React.FC<STListProps> = ({
     klineFilterTimerRef.current = setTimeout(() => {
       klineFilterTimerRef.current = null;
       const list = rebuildStocksFromBoards();
-      // 与 poolStocks 保持同一口径（排除科创/北交 + 市值区间），不为已被筛掉的股票跑 K线过滤
+      // 与 poolStocks 保持同一口径（排除科创/北交 + 市值区间；纯虚拟板块跳过市值过滤）
       const base = list.filter(
         (s) =>
           (!excludeStarBse || !isStarOrBseCode(s.code)) &&
-          (!marketCapFilterEnabled || inMarketCapRange(s, marketCapRange.min, marketCapRange.max))
+          (!marketCapFilterEnabled || isVirtualPoolBoard || inMarketCapRange(s, marketCapRange.min, marketCapRange.max))
       );
       setFiltering(true);
       runFilterStocks(
@@ -1728,6 +1818,7 @@ const STList: React.FC<STListProps> = ({
     excludeStarBse,
     marketCapFilterEnabled,
     marketCapRange,
+    isVirtualPoolBoard,
     ftypes,
     fdays,
     maPeriods,
@@ -1749,12 +1840,12 @@ const STList: React.FC<STListProps> = ({
       const secids = effectiveSecidsRef.current;
       // 「只看题材 / 只看概念」会展开成几十个板块：定时刷新时只补拉还没缓存的，
       // 否则每 6 秒对几十个板块各发一次请求，接口会直接被限流
-      // 虚拟板块「强势股」按交易日整份返回，不需要定时重拉（切训练日时由上面的 effect 整份刷新）
+      // 虚拟板块（强势股 / 涨停股票）按交易日整份返回，不需要定时重拉（切训练日时由上面的 effect 整份刷新）
       const targets = (
         selectedSecidsRef.current.some(isPseudoBoardSecid)
           ? secids.filter((s) => boardStocksCacheRef.current[s] === undefined)
           : secids
-      ).filter((s) => !isStrongPoolSecid(s));
+      ).filter((s) => !isVirtualPoolSecid(s));
       loadBoardsStocks(targets);
     },
     active ? CONST.DEFAULT.STOCK_TREND_DELAY : null
@@ -1769,11 +1860,11 @@ const STList: React.FC<STListProps> = ({
       isLeaderPausedRef.current = true;
       return;
     }
-    // 龙头识别按「单个板块」进行：多板块时取第一个选中板块（虚拟板块「强势股」没有板块指数，跳过它）
-    const primarySecid = effectiveSecidsRef.current.find((s) => !isStrongPoolSecid(s)) || secid;
-    if (!primarySecid || isStrongPoolSecid(primarySecid)) {
+    // 龙头识别按「单个板块」进行：多板块时取第一个真实板块（虚拟板块没有板块指数，跳过它）
+    const primarySecid = effectiveSecidsRef.current.find((s) => !isVirtualPoolSecid(s)) || secid;
+    if (!primarySecid || isVirtualPoolSecid(primarySecid)) {
       console.log('[龙头股] 请先选择一个真实板块/行业');
-      message.warning('强势股池没有板块指数，「龙头识别」请同时选择一个真实板块');
+      message.warning('虚拟板块没有板块指数，「龙头识别」请同时选择一个真实板块');
       return;
     }
 
@@ -3005,8 +3096,8 @@ const STList: React.FC<STListProps> = ({
      * 空数组仍留在缓存里（让 boardsReady 不为死等），只是每次勾选都重试一次。
      */
     const needFetch = (s: string) => {
-      // 强势股池盘中会进出，缓存只用于切换瞬间的兜底，每次勾选都重新取最新池子
-      if (isStrongPoolSecid(s)) {
+      // 虚拟板块盘中会进出，缓存只用于切换瞬间的兜底，每次勾选都重新取最新池子
+      if (isVirtualPoolSecid(s)) {
         return true;
       }
       const cached = boardStocksCacheRef.current[s];
@@ -3526,7 +3617,8 @@ const STList: React.FC<STListProps> = ({
     if (excludeStarBse) {
       list = list.filter((item: any) => isFavorited(item) || !isStarOrBseCode(codeOfListItem(item)));
     }
-    if (marketCapFilterEnabled) {
+    // 纯虚拟板块按池子原样展示；收藏股仍忽略市值过滤
+    if (marketCapFilterEnabled && !isVirtualPoolBoard) {
       list = list.filter(
         (item: any) => isFavorited(item) || inMarketCapRange(item, marketCapRange.min, marketCapRange.max)
       );
@@ -3537,7 +3629,7 @@ const STList: React.FC<STListProps> = ({
       list = list.filter((item: any) => nameOfListItem(item).includes(kw));
     }
     return list;
-  }, [showList, excludeStarBse, marketCapFilterEnabled, marketCapRange, nameFilter, isFavorited]);
+  }, [showList, excludeStarBse, marketCapFilterEnabled, marketCapRange, isVirtualPoolBoard, nameFilter, isFavorited]);
 
   /**
    * 单行是否命中「跳升买入」（按买入阈值过滤的当前阈值判定）
@@ -3620,7 +3712,7 @@ const STList: React.FC<STListProps> = ({
 
   /** 非强势股板块时，给属于当日强势股池的股票行补一枚「强势」标签（不在池子里则组件自行返回 null） */
   const strongTagOf = (item: any) =>
-    isStrongPoolBoard ? null : <StrongStockTag reason={strongTagByCode[codeOfListItem(item)]} />;
+    isVirtualPoolBoard ? null : <StrongStockTag reason={strongTagByCode[codeOfListItem(item)]} />;
 
   /** 形态识别候选池（股票代码集合）：勾选过滤生效时只评列表可见的股票；null = 不过滤，沿用全量口径 */
   const scorePoolCodes = React.useMemo<Set<string> | null>(() => {
@@ -4195,6 +4287,9 @@ const STList: React.FC<STListProps> = ({
           >
             <Select.Option value={STRONG_POOL_SECID} key={STRONG_POOL_SECID}>
               强势股（60日新高 / 多次涨停）
+            </Select.Option>
+            <Select.Option value={ZT_POOL_SECID} key={ZT_POOL_SECID}>
+              涨停股票（ZTList）
             </Select.Option>
             {bktype === BKType.Gainian && (
               <Select.Option value={THEME_ONLY_SECID} key={THEME_ONLY_SECID}>
