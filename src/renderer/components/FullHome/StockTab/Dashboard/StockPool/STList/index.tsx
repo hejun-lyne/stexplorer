@@ -5368,7 +5368,7 @@ const STList: React.FC<STListProps> = ({
               >
                 <Col span={6} style={{ cursor: 'pointer' }} onClick={() => setPanelCode(s.code)}>
                   <div
-                    title={`${rowName}（点击在右侧面板查看公司简介与日K线）`}
+                    title={`${rowName}（点击在右侧面板查看核心题材与日K线）`}
                     style={{
                       color: '#1890ff',
                       display: 'flex',

@@ -58,7 +58,6 @@ import {
   IntradayPatternFeatures,
   Early30Features,
 } from '@/helpers/intradayPattern';
-import { GetCompanyFromTushare } from '@/services/tushare';
 import { ComputeTrainAccount } from '@/helpers/trainAccount';
 import ScoreStockTrade, { POSITION_RATIOS } from './ScoreStockTrade';
 
@@ -137,8 +136,27 @@ const SHORT_SCORE_RISE_DAYS = 10;
 /** 「自低点抬升」达到该值即视为启动（= 信号规则的 minRise；单日跳升另有 20 分阈值） */
 const SHORT_SCORE_RISE_THRESHOLD = 20;
 
-/** 公司简介内存缓存（secid -> 简介），来回切换股票时不重复取数 */
-const introCache = new Map<string, string>();
+/** 核心题材内存缓存（secid -> 题材列表），来回切换股票时不重复取数 */
+const themeCache = new Map<string, CoreThemeItem[]>();
+
+/** 东财核心题材（RPT_F10_CORETHEME_BOARDTYPE）里的字段 */
+interface CoreThemeItem {
+  /** 题材板块名 */
+  BOARD_NAME: string;
+  /** 板块当日涨跌幅（%） */
+  BOARD_YIELD: number;
+  /** 题材板块代码（拉龙头用） */
+  DERIVE_BOARD_CODE?: string;
+  /** 题材板块代码（面板展示用） */
+  NEW_BOARD_CODE?: string;
+  /** 入选该题材的原因 */
+  SELECTED_BOARD_REASON?: string;
+}
+
+/** 题材项的唯一键（东财两种板块代码都有，取其一） */
+function coreThemeKey(t: CoreThemeItem) {
+  return String(t?.DERIVE_BOARD_CODE || t?.NEW_BOARD_CODE || t?.BOARD_NAME || '');
+}
 
 /** 短线评分的三条叠加序列（与详情页 PriceTrend 同口径） */
 interface ShortScoreLines {
@@ -1225,9 +1243,9 @@ const PanelFundsSummary: React.FC = () => {
 };
 
 export interface ScoreStockDetailProps extends ScoreStockPanelProps {
-  /** 列表模式：不显示公司简介、不自己滚动，作为可滚容器里的一段 */
+  /** 列表模式：不显示核心题材、不自己滚动，作为可滚容器里的一段 */
   layout?: 'single' | 'list';
-  /** 是否展示公司简介（列表模式下省略） */
+  /** 是否展示核心题材（列表模式下省略） */
   showIntro?: boolean;
   /** 默认图表类型（列表模式默认看分时） */
   defaultChartMode?: PanelChartMode;
@@ -1254,7 +1272,7 @@ export interface ScoreStockDetailProps extends ScoreStockPanelProps {
 /**
  * 个股信息区域（单股详情 / 列表模式共用）
  *
- * 从上往下：名字+代码（点击打开详情）→ 公司简介 → 分时形态 → 图表（分时/日K）→ 买入卖出操作。
+ * 从上往下：名字+代码（点击打开详情）→ 核心题材 → 分时形态 → 图表（分时/日K）→ 买入卖出操作。
  * 日K线与短线评分同源（Tushare），训练模式下由取数层自动截断到训练日。
  */
 const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
@@ -1279,8 +1297,16 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   fill = false,
 }) => {
   const isList = layout === 'list';
-  const [intro, setIntro] = useState('');
-  const [introLoading, setIntroLoading] = useState(false);
+  const [themes, setThemes] = useState<CoreThemeItem[]>([]);
+  const [themesLoading, setThemesLoading] = useState(false);
+  /** 当前展开原因的题材（默认第一个） */
+  const [activeThemeKey, setActiveThemeKey] = useState('');
+  const activeTheme = useMemo(() => {
+    if (!themes.length) {
+      return null;
+    }
+    return themes.find((t) => coreThemeKey(t) === activeThemeKey) || themes[0];
+  }, [themes, activeThemeKey]);
   const [klines, setKlines] = useState<Stock.KLineItem[]>([]);
   const [klineLoading, setKlineLoading] = useState(false);
   const [klineError, setKlineError] = useState('');
@@ -1341,53 +1367,49 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   // 与详情页 PriceTrend 一致：技术指标默认显示 RSI
   const [techType, setTechType] = useState<number>(TechIndicatorType.RSI);
 
-  // 公司简介：Tushare 优先，取不到时回退东财（内容更全）
-  // 列表模式不展示简介，也就不取：收藏多了会白白多出一串请求
+  // 核心题材：走东财 F10 题材接口（与详情页「核心题材」同源）
+  // 列表模式不展示，也就不取：收藏多了会白白多出一串请求
   useEffect(() => {
+    setActiveThemeKey('');
     if (!showIntro) {
       return () => {};
     }
     let canceled = false;
-    const cached = introCache.get(secid);
-    if (cached != null) {
-      setIntro(cached);
-      setIntroLoading(false);
+    const cached = themeCache.get(secid);
+    if (cached) {
+      setThemes(cached);
+      setThemesLoading(false);
       return () => {
         canceled = true;
       };
     }
-    setIntro('');
-    setIntroLoading(true);
-    (async () => {
-      let text = '';
-      try {
-        const company = await GetCompanyFromTushare(secid);
-        text = company?.gsjs || '';
-      } catch {
-        text = '';
-      }
-      if (!text) {
-        try {
-          const company = await Services.Stock.GetABCompany(secid);
-          text = company?.gsjs || '';
-        } catch {
-          text = '';
+    setThemes([]);
+    setThemesLoading(true);
+    Services.Stock.GetStockThemes(code)
+      .then((data) => {
+        const list: CoreThemeItem[] = Array.isArray(data) ? (data as CoreThemeItem[]) : [];
+        if (list.length) {
+          // 只缓存取到的内容：空结果（接口异常/无数据）留待下次重试
+          themeCache.set(secid, list);
         }
-      }
-      if (text) {
-        // 只缓存取到的内容：空结果（接口异常/无数据）留待下次重试
-        introCache.set(secid, text);
-      }
-      if (canceled) {
-        return;
-      }
-      setIntro(text);
-      setIntroLoading(false);
-    })();
+        if (!canceled) {
+          setThemes(list);
+        }
+      })
+      .catch(() => {
+        if (!canceled) {
+          setThemes([]);
+        }
+      })
+      .finally(() => {
+        if (!canceled) {
+          setThemesLoading(false);
+        }
+      });
     return () => {
       canceled = true;
     };
-  }, [secid, showIntro]);
+  }, [secid, code, showIntro]);
 
   // 日K线（与评分同源）
   useEffect(() => {
@@ -2177,19 +2199,53 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
 
       {showIntro ? (
         <div style={{ marginTop: 8 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>公司简介</div>
-          <div
-            style={{
-              fontSize: 12,
-              lineHeight: 1.7,
-              color: 'var(--secondary-text-color)',
-              whiteSpace: 'pre-wrap',
-              maxHeight: 120,
-              overflowY: 'auto',
-            }}
-          >
-            {introLoading ? <Spin size="small" /> : intro || '暂无公司简介'}
-          </div>
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>核心题材</div>
+          {themesLoading ? (
+            <Spin size="small" />
+          ) : themes.length ? (
+            <>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {themes.map((t) => {
+                  const key = coreThemeKey(t);
+                  const isActive = activeTheme != null && coreThemeKey(activeTheme) === key;
+                  const yieldColor = Utils.GetValueColor(t.BOARD_YIELD).color;
+                  return (
+                    <Tag
+                      key={key}
+                      style={{
+                        marginInlineEnd: 0,
+                        cursor: 'pointer',
+                        opacity: isActive ? 1 : 0.6,
+                        color: isActive ? yieldColor : undefined,
+                        borderColor: isActive ? yieldColor : undefined,
+                      }}
+                      onClick={() => setActiveThemeKey(key)}
+                    >
+                      {t.BOARD_NAME}
+                      <span style={{ marginLeft: 4, color: yieldColor }}>
+                        {typeof t.BOARD_YIELD === 'number' ? `${t.BOARD_YIELD.toFixed(2)}%` : '--'}
+                      </span>
+                    </Tag>
+                  );
+                })}
+              </div>
+              <div
+                style={{
+                  marginTop: 4,
+                  fontSize: 12,
+                  lineHeight: 1.7,
+                  color: 'var(--secondary-text-color)',
+                  whiteSpace: 'pre-wrap',
+                  maxHeight: 120,
+                  overflowY: 'auto',
+                }}
+              >
+                {activeTheme?.SELECTED_BOARD_REASON || '暂无题材说明'}
+              </div>
+            </>
+          ) : (
+            <div style={{ fontSize: 12, color: 'var(--secondary-text-color)' }}>暂无核心题材</div>
+          )}
         </div>
       ) : null}
 
