@@ -43,7 +43,7 @@ import {
   SHORT_SCORE_SELL_MARK_COLOR,
 } from '@/helpers/shortTermScoreBacktest';
 import type { ShortScoreSignal } from '@/helpers/shortTermScoreBacktest';
-import { BuildDailyKFromTrends, GetTrendOverlayIndex } from '@/helpers/stock';
+import { BuildDailyKFromTrends, GetLimitUpPct, GetTrendOverlayIndex } from '@/helpers/stock';
 import {
   buildTrendIndexOverlay,
   GetTrendIndexBrief,
@@ -73,6 +73,12 @@ const MA_PERIODS = [5, 10, 20];
 const PREV_LOW_COLOR = '#13c2c2';
 /** 分时上「昨日开盘价」参考线颜色 */
 const PREV_OPEN_COLOR = '#faad14';
+/** 日K上「严重异常波动价」红线颜色 */
+const ABNORMAL_LINE_COLOR = '#ff3b30';
+/** 严重异常波动累计窗口（交易日） */
+type AbnormalWindow = 10 | 30;
+/** 异动基准指数日K缓存：同一指数 + 训练日只取一次（列表模式下多面板共用） */
+const abnormalIndexKlineCache = new Map<string, Stock.KLineItem[]>();
 /** 图表默认显示区间（与详情页 PriceTrend 一致：默认看最近一半） */
 const DEFAULT_RANGE = { start: 50, end: 100 };
 /** 缩放步长（%） */
@@ -117,6 +123,8 @@ interface KlineOptionParams {
   height?: number;
   /** 紧凑模式（列表模式）：隐藏时间 / 价格轴标签 */
   compact?: boolean;
+  /** 严重异常波动红线价（10/30日窗口，有值时在日K主图画上下两条红线） */
+  abnormal?: AbnormalPriceLine | null;
 }
 
 /** 列表模式的图表高度：压缩为原来的 60%，一屏能同时看更多股票 */
@@ -453,7 +461,7 @@ function buildTechSeries(
  * 布局（价格 / 成交量 / 技术指标）按开关动态排布，高度用像素计算，
  * 保证在较矮的面板里各 grid 也能等分得比较均匀。
  */
-function buildKlineOption({ klines, range, showVolume, techType, shortScoreScores, height, compact = false }: KlineOptionParams) {
+function buildKlineOption({ klines, range, showVolume, techType, shortScoreScores, height, compact = false, abnormal }: KlineOptionParams) {
   const colors = Utils.getVariablesColor(CONST.VARIABLES);
   const upColor = colors['--increase-color'] || UP_COLOR_FALLBACK;
   const downColor = colors['--reduce-color'] || DOWN_COLOR_FALLBACK;
@@ -592,8 +600,13 @@ function buildKlineOption({ klines, range, showVolume, techType, shortScoreScore
   const endIndex = Math.min(total, Math.ceil((total * range.end) / 100));
   const showed = klines.slice(startIndex, endIndex);
   if (showed.length) {
-    yAxis[0].min = Math.min(...showed.map((k) => k.zd));
-    yAxis[0].max = Math.max(...showed.map((k) => k.zg));
+    // 异动红线也要纳入轴范围，否则线会被裁在可视区外
+    const bounds = showed.flatMap((k) => [Number(k.zd), Number(k.zg)]);
+    if (abnormal) {
+      bounds.push(abnormal.up, abnormal.down);
+    }
+    yAxis[0].min = Math.min(...bounds);
+    yAxis[0].max = Math.max(...bounds);
   }
 
   const series: any[] = [
@@ -607,6 +620,41 @@ function buildKlineOption({ klines, range, showVolume, techType, shortScoreScore
         borderColor: upColor,
         borderColor0: downColor,
       },
+      ...(abnormal
+        ? {
+            markLine: {
+              symbol: 'none',
+              silent: true,
+              precision: 2,
+              data: [
+                {
+                  yAxis: abnormal.up,
+                  name: '异动上轨',
+                  lineStyle: { color: ABNORMAL_LINE_COLOR, type: 'dashed', width: 1 },
+                  label: {
+                    show: !compact,
+                    position: 'insideEndTop',
+                    color: ABNORMAL_LINE_COLOR,
+                    fontSize: 9,
+                    formatter: `异动↑ ${abnormal.up.toFixed(2)}`,
+                  },
+                },
+                {
+                  yAxis: abnormal.down,
+                  name: '异动下轨',
+                  lineStyle: { color: ABNORMAL_LINE_COLOR, type: 'dashed', width: 1 },
+                  label: {
+                    show: !compact,
+                    position: 'insideEndBottom',
+                    color: ABNORMAL_LINE_COLOR,
+                    fontSize: 9,
+                    formatter: `异动↓ ${abnormal.down.toFixed(2)}`,
+                  },
+                },
+              ],
+            },
+          }
+        : {}),
     },
     ...MA_PERIODS.map((period, i) => ({
       name: `MA${period}`,
@@ -696,6 +744,13 @@ function buildKlineOption({ klines, range, showVolume, techType, shortScoreScore
             `开 <b>${open.toFixed(2)}</b>　收 <b>${close.toFixed(2)}</b>`,
             `高 <b>${high.toFixed(2)}</b>　低 <b>${low.toFixed(2)}</b>`,
           ];
+          if (abnormal) {
+            const idx = abnormal.hasIndex ? `含${abnormal.indexName}偏离` : '未取到指数，按零偏离';
+            rows.push(
+              `<span style="color:${ABNORMAL_LINE_COLOR}">${abnormal.window}日严重异动价 ` +
+                `<b>↑${abnormal.up.toFixed(2)}(+${abnormal.upPct}%) ↓${abnormal.down.toFixed(2)}(-${abnormal.downPct}%)</b>（${idx}）</span>`
+            );
+          }
           list.forEach((p) => {
             if (p.seriesName === '成交量') {
               const vol = Number(klines[Number(p.dataIndex)]?.cjl ?? p.data?.[1]);
@@ -768,6 +823,100 @@ function trendTimeLabel(datetime: string) {
  */
 function dateKey(d: any) {
   return String(d || '').replace(/[^0-9]/g, '').substring(0, 8);
+}
+
+/** 规则文档口径的基准指数（上证A股指数 / 深证A指 / 创业板综指 / 科创50 / 北证50） */
+const ABNORMAL_INDEX_NAMES: Record<string, string> = {
+  '1.000002': '上证A股指数',
+  '0.399107': '深证A指',
+  '0.399102': '创业板综指',
+  '1.000688': '科创50',
+  '0.899050': '北证50',
+};
+
+/**
+ * 严重异常波动累计偏离阈值（%）：
+ * 沪深主板 / 创业板 / 科创板：10日 +100/-50、30日 +200/-70；
+ * 北交所：10日 +150/-60、30日 +300/-75。
+ */
+function severeAbnormalPct(secid: string, name: string, window: AbnormalWindow) {
+  if (GetLimitUpPct(secid, name) === 30) {
+    return window === 10 ? { up: 150, down: 60 } : { up: 300, down: 75 };
+  }
+  return window === 10 ? { up: 100, down: 50 } : { up: 200, down: 70 };
+}
+
+/** 按股票板块选基准指数；北证50 数据源可能不支持，取不到时按零偏离退化 */
+function abnormalIndexSecid(secid: string) {
+  const id = String(secid || '');
+  const code = id.split('.').pop() || '';
+  if (/^(300|301|302)/.test(code)) return '0.399102';
+  if (/^(688|689)/.test(code)) return '1.000688';
+  if (/^(4|8|920)/.test(code)) return '0.899050';
+  if (id.startsWith('1.')) return '1.000002';
+  if (/^(000|001|002|003)/.test(code)) return '0.399107';
+  return '';
+}
+
+interface AbnormalPriceLine {
+  /** 最近一根日K对应的严重异动红线价 */
+  up: number;
+  down: number;
+  upPct: number;
+  downPct: number;
+  window: AbnormalWindow;
+  baseDate: string;
+  date: string;
+  indexName: string;
+  hasIndex: boolean;
+}
+
+/**
+ * 用最后一根日K计算严重异常波动红线价：
+ *   P = N日前收盘价 × (1 + 上/下偏离阈值 + 同期基准指数涨跌幅)
+ * 指数缺口（未取到 / 北交所）按 0 处理，图上会标注为「未取到，按零偏离」。
+ */
+function computeAbnormalPriceLine(
+  klines: Stock.KLineItem[],
+  indexKlines: Stock.KLineItem[],
+  secid: string,
+  name: string,
+  window: AbnormalWindow
+): AbnormalPriceLine | null {
+  const last = klines.length - 1;
+  if (last < window) {
+    return null;
+  }
+  const base = klines[last - window];
+  const baseClose = Number(base?.sp);
+  const lastClose = Number(klines[last]?.sp);
+  if (!(baseClose > 0) || !(lastClose > 0)) {
+    return null;
+  }
+  const pct = severeAbnormalPct(secid, name, window);
+  const idxMap = new Map<string, number>();
+  indexKlines.forEach((k) => {
+    const v = Number(k?.sp);
+    if (v > 0) {
+      idxMap.set(dateKey(k?.date), v);
+    }
+  });
+  const idxBase = idxMap.get(dateKey(base?.date));
+  const idxLast = idxMap.get(dateKey(klines[last]?.date));
+  const hasIndex = !!(idxBase && idxLast);
+  const indexReturn = hasIndex ? idxLast! / idxBase! - 1 : 0;
+  const indexSecid = abnormalIndexSecid(secid);
+  return {
+    up: baseClose * (1 + pct.up / 100 + indexReturn),
+    down: baseClose * (1 - pct.down / 100 + indexReturn),
+    upPct: pct.up,
+    downPct: pct.down,
+    window,
+    baseDate: String(base?.date || ''),
+    date: String(klines[last]?.date || ''),
+    indexName: hasIndex ? ABNORMAL_INDEX_NAMES[indexSecid] || indexSecid : '',
+    hasIndex,
+  };
 }
 
 /** C5a 特征明细（悬浮提示） */
@@ -1310,6 +1459,8 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   const [klines, setKlines] = useState<Stock.KLineItem[]>([]);
   const [klineLoading, setKlineLoading] = useState(false);
   const [klineError, setKlineError] = useState('');
+  /** 异动红线基准指数日K（按指数 + 训练日缓存，多面板共用一次取数） */
+  const [abnormalIndexKlines, setAbnormalIndexKlines] = useState<Stock.KLineItem[]>([]);
 
   const inTraining = !!trainDate;
 
@@ -1366,6 +1517,8 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   const [showVolume, setShowVolume] = useState(!isList);
   // 与详情页 PriceTrend 一致：技术指标默认显示 RSI
   const [techType, setTechType] = useState<number>(TechIndicatorType.RSI);
+  /** 严重异动红线统计窗口：默认 10 个交易日，可切到 30 日 */
+  const [abnormalWindow, setAbnormalWindow] = useState<AbnormalWindow>(10);
 
   // 核心题材：走东财 F10 题材接口（与详情页「核心题材」同源）
   // 列表模式不展示，也就不取：收藏多了会白白多出一串请求
@@ -1442,6 +1595,34 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
       canceled = true;
     };
     // 训练日推进也要重取：日K在取数层按训练日截断，不重取会一直停在上一交易日
+  }, [secid, trainDate]);
+
+  // 异动红线的基准指数日K：与个股日K同源，按指数 + 训练日缓存，避免列表模式重复取数
+  useEffect(() => {
+    const indexSecid = abnormalIndexSecid(secid);
+    if (!indexSecid) {
+      setAbnormalIndexKlines([]);
+      return () => {};
+    }
+    const cacheKey = `${indexSecid}_${trainDate || 'live'}`;
+    const cached = abnormalIndexKlineCache.get(cacheKey);
+    setAbnormalIndexKlines(cached || []);
+    if (cached) {
+      return () => {};
+    }
+    let canceled = false;
+    Services.Stock.GetKFromDataSource(SHORT_SCORE_SOURCE, indexSecid, KLineType.Day, PANEL_KLINE_LIMIT)
+      .then((r) => {
+        if (canceled || r?.error || !r?.ks?.length) {
+          return;
+        }
+        abnormalIndexKlineCache.set(cacheKey, r.ks);
+        setAbnormalIndexKlines(r.ks);
+      })
+      .catch(() => {});
+    return () => {
+      canceled = true;
+    };
   }, [secid, trainDate]);
 
   // 短线评分曲线：选中该技术指标时现取数逐日计算（不读评分缓存），算完再画线
@@ -1836,6 +2017,12 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     return bar ? [...base, bar] : base;
   }, [inTraining, trainTimeStarted, trainTime, trainDate, trendDayKey, trends, visibleTrends, klines, trendZs, secid]);
 
+  /** 严重异常波动红线价：随窗口、最新日K和基准指数日K变化 */
+  const abnormalLine = useMemo(
+    () => computeAbnormalPriceLine(displayKlines, abnormalIndexKlines, secid, name, abnormalWindow),
+    [displayKlines, abnormalIndexKlines, secid, name, abnormalWindow]
+  );
+
   /**
    * 昨日K线：分时所属交易日之前（含训练日口径）的最后一根日K
    *
@@ -1997,6 +2184,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
           shortScoreScores,
           height: klineHeight,
           compact: isList,
+          abnormal: abnormalLine,
         })
       : { option: null, chartHeight: klineHeight };
   }, [
@@ -2010,6 +2198,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     range,
     techType,
     shortScoreScores,
+    abnormalLine,
     darkMode,
     lowKey,
     isList,
@@ -2394,6 +2583,26 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
               {!isList ? (
                 <Tooltip title="成交量">
                   <Switch size="small" checked={showVolume} onChange={setShowVolume} />
+                </Tooltip>
+              ) : null}
+              {!isList ? (
+                <Select
+                  size="small"
+                  style={{ width: 100 }}
+                  value={abnormalWindow}
+                  onChange={(v) => setAbnormalWindow(Number(v) as AbnormalWindow)}
+                >
+                  <Select.Option value={10}>10日严重异动</Select.Option>
+                  <Select.Option value={30}>30日严重异动</Select.Option>
+                </Select>
+              ) : null}
+              {!isList && abnormalLine ? (
+                <Tooltip
+                  title={`以 ${abnormalLine.baseDate} 收盘为基准，${abnormalLine.window}日累计偏离达到 +${abnormalLine.upPct}% / -${abnormalLine.downPct}% 的价格；基准指数：${abnormalLine.indexName || '未取到，按零偏离'}`}
+                >
+                  <span style={{ fontSize: 11, color: ABNORMAL_LINE_COLOR, whiteSpace: 'nowrap' }}>
+                    红线={abnormalLine.window}日严重异动 ↑{abnormalLine.up.toFixed(2)} ↓{abnormalLine.down.toFixed(2)}
+                  </span>
                 </Tooltip>
               ) : null}
               {!isList ? (
