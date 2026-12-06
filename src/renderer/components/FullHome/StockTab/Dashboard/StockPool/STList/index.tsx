@@ -68,6 +68,7 @@ import {
   ShortTermScoreRow,
   ShortTermScoreSeries,
 } from '@/helpers/shortTermScoreList';
+import type { PreopenNote } from '@/helpers/trainPreopen';
 import { precomputeShortTermScores } from '@/helpers/shortTermScorePrecompute';
 import {
   computeBoardStrengthScores,
@@ -1002,29 +1003,55 @@ const STList: React.FC<STListProps> = ({
    */
   const trainDay = ontrain && trainDate ? String(trainDate).replace(/-/g, '') : '';
 
-  // ========== 盘前分析（按训练日存一条，展示在「训练记录 · 盘前分析」） ==========
-  /** 当前要写的盘前分析所属日期：训练日优先，非训练模式用今天 */
-  const preopenDate = trainDay
+  // ========== 盘前分析（按交易日存一条，展示在「训练记录 · 盘前分析」） ==========
+  /** 当前训练日 / 今天对应的日期：训练日优先，非训练模式用今天 */
+  const todayPreopenDate = trainDay
     ? `${trainDay.substring(0, 4)}-${trainDay.substring(4, 6)}-${trainDay.substring(6, 8)}`
     : dayjs().format('YYYY-MM-DD');
+  const [preopenDate, setPreopenDate] = useState(todayPreopenDate);
   const [preopenText, setPreopenText] = useState('');
   const [preopenSavedText, setPreopenSavedText] = useState('');
   const [preopenSavedAt, setPreopenSavedAt] = useState('');
+  /** 左侧日期列表：已有记录 + 当前日期（未写记录也能选回来新建） */
+  const [preopenNotes, setPreopenNotes] = useState<PreopenNote[]>([]);
   /** 输入区默认展开（列表下方整宽 footer，可收起给列表让出高度） */
   const [preopenOpen, setPreopenOpen] = useState(true);
-  // 训练日 / 日期切换时载入当天的盘前分析（不同训练日互不覆盖）
+  const refreshPreopenNotes = useCallback(() => {
+    const notes = Helpers.TrainPreopen.ListPreopenNotes();
+    const addIfMissing = (date: string) => {
+      if (date && !notes.some((n) => n.date === date)) {
+        notes.push({ date, text: '', updatedAt: '' });
+      }
+    };
+    addIfMissing(todayPreopenDate);
+    addIfMissing(preopenDate);
+    notes.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    setPreopenNotes(notes);
+  }, [todayPreopenDate, preopenDate]);
+  // 训练日切换后回到该训练日，避免编辑内容写到上一个日期
+  useEffect(() => {
+    setPreopenDate(todayPreopenDate);
+  }, [todayPreopenDate]);
+  // 日期切换时载入当天的盘前分析（不同日期互不覆盖）
   useEffect(() => {
     const note = Helpers.TrainPreopen.ReadPreopenNote(preopenDate);
     setPreopenText(note?.text || '');
     setPreopenSavedText(note?.text || '');
     setPreopenSavedAt(note?.updatedAt || '');
   }, [preopenDate]);
+  // 展开 / 回到结果模式时刷新日期列表：用户库回填可能晚于组件挂载
+  useEffect(() => {
+    if (displayMode === 'shortScore' && preopenOpen) {
+      refreshPreopenNotes();
+    }
+  }, [displayMode, preopenOpen, refreshPreopenNotes]);
   const savePreopen = useCallback(() => {
     const note = Helpers.TrainPreopen.WritePreopenNote(preopenDate, preopenText);
     setPreopenSavedText(note?.text || '');
     setPreopenSavedAt(note?.updatedAt || '');
+    refreshPreopenNotes();
     message.success(note ? '盘前分析已保存，可在「训练记录 · 盘前分析」查看' : '盘前分析已清空');
-  }, [preopenDate, preopenText]);
+  }, [preopenDate, preopenText, refreshPreopenNotes]);
 
   // ========== 训练时间推进（09:25 ~ 15:00，跳过非交易时间） ==========
   // 时间轴按训练日内的「时刻」推进：列表的 K线形态、详情页的分时与日K都只展示到这个时刻为止。
@@ -5713,24 +5740,65 @@ const STList: React.FC<STListProps> = ({
               </Button>
             </div>
             {preopenOpen && (
-              <Input.TextArea
-                value={preopenText}
-                onChange={(e) => setPreopenText(e.target.value)}
-                onBlur={() => {
-                  if (preopenText !== preopenSavedText) {
-                    savePreopen();
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    savePreopen();
-                  }
-                }}
-                autoSize={{ minRows: 5, maxRows: 10 }}
-                placeholder="盘前分析：今日情绪判断、主线与分歧、重点标的与计划（Ctrl/⌘+Enter 或失焦保存）"
-                style={{ fontSize: 12, marginTop: 4, width: '100%', boxSizing: 'border-box', resize: 'none' }}
-              />
+              <div style={{ display: 'flex', alignItems: 'stretch', gap: 8, marginTop: 4, minHeight: 0 }}>
+                {/* 左侧：全部盘前分析日期，点选后内容同步到右侧输入框 */}
+                <div
+                  style={{
+                    flex: '0 0 104px',
+                    width: 104,
+                    maxHeight: 168,
+                    overflowY: 'auto',
+                    border: '1px solid var(--border-color)',
+                    borderRadius: 3,
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  {preopenNotes.map((n) => {
+                    const selected = n.date === preopenDate;
+                    return (
+                      <div
+                        key={n.date}
+                        onClick={() => setPreopenDate(n.date)}
+                        title={n.text ? n.date : `${n.date}（未填写）`}
+                        style={{
+                          padding: '3px 6px',
+                          fontSize: 11,
+                          whiteSpace: 'nowrap',
+                          cursor: 'pointer',
+                          color: selected ? '#fff' : 'var(--reverse-text-color)',
+                          background: selected ? '#1890ff' : 'transparent',
+                        }}
+                      >
+                        {n.date}
+                      </div>
+                    );
+                  })}
+                </div>
+                <Input.TextArea
+                  value={preopenText}
+                  onChange={(e) => setPreopenText(e.target.value)}
+                  onBlur={() => {
+                    if (preopenText !== preopenSavedText) {
+                      savePreopen();
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      savePreopen();
+                    }
+                  }}
+                  autoSize={{ minRows: 5, maxRows: 10 }}
+                  placeholder="盘前分析：今日情绪判断、主线与分歧、重点标的与计划（Ctrl/⌘+Enter 或失焦保存）"
+                  style={{
+                    fontSize: 12,
+                    flex: '1 1 auto',
+                    minWidth: 0,
+                    boxSizing: 'border-box',
+                    resize: 'none',
+                  }}
+                />
+              </div>
             )}
           </div>
         )}
