@@ -50,7 +50,7 @@ import {
 import type { ShortScoreSignal } from '@/helpers/shortTermScoreBacktest';
 import { useHomeContext } from '@/components/FullHome';
 import styles from './index.scss';
-import { Tag, Switch, Input, Select, Slider, Form } from 'antd';
+import { Tag, Switch, Input, Select, Slider, Form, Tooltip } from 'antd';
 import { batch, useDispatch, useSelector } from 'react-redux';
 import { GetKlinesAndFlows } from '@/helpers/stock';
 import {
@@ -812,6 +812,53 @@ function getMarkLineData(darkMode: boolean, zs?: number, chansGSpot?: number) {
     });
   }
   return markLineData;
+}
+/** 斐波那契水平位：回撤 0.236/0.382/0.5/0.618/0.786，扩展 1.272/1.618 */
+const FIB_LEVELS = [
+  { ratio: 0.236, label: '23.6%', extension: false },
+  { ratio: 0.382, label: '38.2%', extension: false },
+  { ratio: 0.5, label: '50%', extension: false },
+  { ratio: 0.618, label: '61.8%', extension: false },
+  { ratio: 0.786, label: '78.6%', extension: false },
+  { ratio: 1.272, label: '127.2%', extension: true },
+  { ratio: 1.618, label: '161.8%', extension: true },
+];
+interface FibLevel {
+  name: string;
+  value: number;
+  extension: boolean;
+}
+/** 取区间最高/最低，按波段方向算回撤位与扩展位（上涨段从高点往下回撤，下跌段反之） */
+function getFibLevels(ks: Stock.KLineItem[]): FibLevel[] {
+  if (!ks || ks.length < 2) {
+    return [];
+  }
+  let high = -Infinity;
+  let low = Infinity;
+  ks.forEach((k) => {
+    const h = Number(k.zg);
+    const l = Number(k.zd);
+    if (Number.isFinite(h)) {
+      high = Math.max(high, h);
+    }
+    if (Number.isFinite(l)) {
+      low = Math.min(low, l);
+    }
+  });
+  if (!Number.isFinite(high) || !Number.isFinite(low) || high <= low) {
+    return [];
+  }
+  const d = high - low;
+  const up = Number(ks[ks.length - 1].sp) >= Number(ks[0].kp);
+  return FIB_LEVELS.map(({ ratio, label, extension }) => {
+    let value: number;
+    if (extension) {
+      value = up ? high + d * (ratio - 1) : low - d * (ratio - 1);
+    } else {
+      value = up ? high - d * ratio : low + d * ratio;
+    }
+    return { name: `Fib ${label}`, value: Number(value.toFixed(3)), extension };
+  }).filter((l) => Number.isFinite(l.value) && l.value > 0);
 }
 function getMarkPointData(klineValues: any[]) {
   const markPoints: any[] = [];
@@ -2845,6 +2892,8 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
     useUSWorkDayTimeToDo(isUSStock ? trendRefreshCallback : () => {}, isUSStock ? CONST.DEFAULT.STOCK_TREND_DELAY : null);
 
     const [lineEnabled, setLineEnabled] = useState(false);
+    /** 黄金分割图层：按框选区间（若有）或当前可视区间取高低点 */
+    const [fibEnabled, setFibEnabled] = useState(false);
     const changeLineEnabled = useCallback(
       (on) => {
         const points = on ? linePoints : [];
@@ -2890,6 +2939,22 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       [lineEnabled, linePoints, chartOptions, typeIndex]
     );
     const [selectedArea, setSelectedArea] = useState<Stock.KLineAreaItem | null>(null);
+    const fibKs = useMemo(() => {
+      if (!fibEnabled) {
+        return [] as Stock.KLineItem[];
+      }
+      // 框选区间优先：在两个枢轴点之间画斐波那契，未框选时退回当前可视区间
+      if (selectedArea) {
+        const s = displayKlines.findIndex((k) => k.date === selectedArea.start);
+        const e = displayKlines.findIndex((k) => k.date === selectedArea.end);
+        if (s >= 0 && e >= s) {
+          return displayKlines.slice(s, e + 1);
+        }
+      }
+      const s = Math.floor((displayKlines.length * range.start) / 100);
+      const e = Math.ceil((displayKlines.length * range.end) / 100);
+      return displayKlines.slice(s, e);
+    }, [fibEnabled, selectedArea, displayKlines, range]);
     const onBrushEnd = useCallback(
       (e: any) => {
         if (e.areas) {
@@ -3581,6 +3646,17 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
                 yAxis: selectedArea.avgcost,
               });
             }
+            // 斐波那契回撤 / 扩展水平线：回撤蓝色，扩展橙色
+            const fibLines = fibEnabled ? getFibLevels(fibKs) : [];
+            fibLines.forEach((l) => {
+              const color = l.extension ? '#fa8c16' : '#1890ff';
+              mData.push({
+                name: l.name,
+                yAxis: l.value,
+                label: { color, fontSize: 10 },
+                lineStyle: { color, type: 'dashed', width: 1, opacity: 0.8 },
+              });
+            });
             // 买入委托未成交前（模拟训练：y=0 的次日委托）不画到图上
             const allBuyPoints = [
               ...(config?.buyPoints || []),
@@ -3667,6 +3743,19 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
                   });
                 }
               }
+              // 扩展位可能落在可视价格区间外，临时把价格轴撑开，否则线会被裁掉
+              if (fibLines.length && opt.yAxis?.[0]) {
+                const axis = opt.yAxis[0];
+                const axisMin = Number(axis.min);
+                const axisMax = Number(axis.max);
+                const values = fibLines.map((l) => l.value);
+                if (Number.isFinite(axisMin)) {
+                  axis.min = Math.min(axisMin, ...values);
+                }
+                if (Number.isFinite(axisMax)) {
+                  axis.max = Math.max(axisMax, ...values);
+                }
+              }
               if (opt.series[0].markLine) {
                 opt.series[0].markLine.data = mData;
               }
@@ -3736,6 +3825,8 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         zs,
         trendZs,
         selectedArea,
+        fibEnabled,
+        fibKs,
         config?.markLines,
         config?.buyPoints,
         config?.sellPoints,
@@ -3793,6 +3884,16 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         ))}
         <Switch style={{ marginLeft: 5 }} checkedChildren="缠开" unCheckedChildren="缠关" onChange={(on) => setFractal(on)} />
         <Switch style={{ marginLeft: 5 }} checkedChildren="画线" unCheckedChildren="画线" onChange={changeLineEnabled} />
+        <Tooltip title="斐波那契水平位：优先用框选区间的高低点，未框选时用当前可视区间；蓝色为回撤位，橙色为扩展位">
+          <Switch
+            style={{ marginLeft: 5 }}
+            checked={fibEnabled}
+            disabled={typeIndex === 0}
+            checkedChildren="黄金分割"
+            unCheckedChildren="黄金分割"
+            onChange={(on) => setFibEnabled(!!on)}
+          />
+        </Tooltip>
       </>
     );
 
