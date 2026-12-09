@@ -118,7 +118,7 @@ const WatchlistTag: React.FC<{ meta?: StrongWatchlistMeta }> = ({ meta }) => {
 };
 
 /**
- * 收藏股的自定义标签：显示在股票名字后面
+ * 收藏股的自定义标签：交易模式结果列表中单独成列展示
  *
  * 标签在右侧单股面板里打（只有已收藏的股票能打），列表行只做只读展示：
  * 最多显示 2 枚，其余折成 +N，悬停看全部标签。
@@ -225,6 +225,12 @@ const isPseudoBoardSecid = (secid: string): boolean =>
  * 因此它不参与板块成分股取数，也不进「股票→所属板块」映射（板块维度评分仍落在真实板块上）。
  */
 const STRONG_POOL_SECID = '__STRONG_POOL__';
+
+/** 自定义标签筛选：「无标签」伪值（与真实标签不冲突） */
+const TAG_FILTER_NONE = '__no_custom_tag__';
+
+/** 6 位代码 → 东财 secid（分时推送 / 缓存 key 通用） */
+const codeToTrendSecid = (code: string): string => `${code.startsWith('6') ? '1' : '0'}.${code}`;
 
 /** 虚拟板块（强势股池）：直接取池子，不做板块成分股请求 */
 const isStrongPoolSecid = (secid: string): boolean => secid === STRONG_POOL_SECID;
@@ -726,6 +732,10 @@ const STList: React.FC<STListProps> = ({
   const [panelCode, setPanelCode] = useState('');
   // 板块筛选：仅显示属于所选板块的股票（多选，空数组=不过滤；值为板块代码 BKxxxx）
   const [shortScoreBoards, setShortScoreBoards] = useState<string[]>([]);
+  // 自定义标签筛选：仅显示带有所选标签的股票（多选，空数组=不过滤；支持「无标签」）
+  const [shortScoreTagFilter, setShortScoreTagFilter] = useState<string[]>([]);
+  // 当日分时实时行情（涨幅 / 5分钟涨速），必须在 showList 之前声明，供行合并使用
+  const [intradayQuoteByCode, setIntradayQuoteByCode] = useState<Record<string, Helpers.Stock.IntradayQuote>>({});
   /**
    * 股票代码 -> 所属板块（东财 slist，与详情页 BanKuai 同源）
    *
@@ -858,6 +868,7 @@ const STList: React.FC<STListProps> = ({
     }
     prevBoardsKeyForFilterRef.current = effectiveBoardsKey;
     setShortScoreBoards([]);
+    setShortScoreTagFilter([]);
     setCurrentPage(1);
   }, [effectiveBoardsKey]);
   /** 每个板块的成分股缓存：secid -> stocks（多板块合并前各自独立保存） */
@@ -957,6 +968,21 @@ const STList: React.FC<STListProps> = ({
     const s = state.setting.systemSetting;
     return s[FavoriteTagsKeyOfMode(s)] || EMPTY_FAVORITE_TAGS;
   });
+  /** 自定义标签筛选下拉项：按当前模式收藏股上已打的标签聚合，按使用次数倒序 */
+  const customTagFilterOptions = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    Object.values(favoriteTagsByCode || {}).forEach((tags) => {
+      (tags || []).forEach((tag) => counts.set(tag, (counts.get(tag) || 0) + 1));
+    });
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => ({ label: tag, value: tag, count }));
+  }, [favoriteTagsByCode]);
+  /** 「无标签」选项的计数：当前模式收藏了但没打任何标签的股票 */
+  const customTagUntaggedCount = React.useMemo(
+    () => Object.values(favoriteTagsByCode || {}).filter((tags) => !(tags || []).length).length,
+    [favoriteTagsByCode]
+  );
   const isFavorited = useCallback((item: any) => favoriteSet.has(codeOfListItem(item)), [favoriteSet]);
   // 训练工具栏维护的交易日列表 / 训练进度（训练模式下 STList 也要能按交易日推进）
   const { days: trainDays, progress: trainProgress } = useSelector((state: StoreState) => state.train);
@@ -3330,9 +3356,14 @@ const STList: React.FC<STListProps> = ({
   const updateSortType = useCallback((key: string) => {
     setSortTypes((prev) => {
       const currentType = prev[key] || 0;
-      // K线形态 / 强势度列：常用顺序是「优先级/分数高的在前」，第一次点击直接给降序（2），
+      // K线形态 / 强势度 / 涨幅类列：常用顺序是「高的在前」，第一次点击直接给降序（2），
       // 再点一次给升序（1），第三次取消；其余列沿用「升序 → 降序 → 取消」
-      const preferDescFirst = key === KLINE_SHAPE_SORT_KEY || key === STRENGTH_SORT_KEY;
+      const preferDescFirst =
+        key === KLINE_SHAPE_SORT_KEY ||
+        key === STRENGTH_SORT_KEY ||
+        key === 'zdf' ||
+        key === 'cm5' ||
+        key === 'chg10d';
       const nextType = preferDescFirst
         ? currentType === 0
           ? 2
@@ -3542,10 +3573,19 @@ const STList: React.FC<STListProps> = ({
     if (displayMode === 'shortScore') {
       // 强势度是点击「交易模式」后按板块成份股算出来的，可能晚于逐行推送的结果到达：
       // 在这里按代码合并，既能补齐后到的分数，又能让排序直接作用在合并后的行上
+      // 涨幅 / 5分钟涨速取自当前板块股票池快照（东财 slist：f3 / f11），评分行本身不带这两个字段
+      const quoteByCode = new Map((stocks as any[]).map((s) => [codeOfListItem(s), s]));
       let list: any[] = shortScoreData.map((row: any) => {
-        const score = strengthScores[codeOfListItem(row)] || strengthScores[String(row?.code || '').trim()];
+        const rowCode = codeOfListItem(row);
+        const score = strengthScores[rowCode] || strengthScores[String(row?.code || '').trim()];
+        const quote = quoteByCode.get(rowCode) || (row as any);
+        // 当日分时实时值优先；未收到推送时（训练推进前/推送未连接）才回退到快照
+        const live = intradayQuoteByCode[rowCode];
         return {
           ...row,
+          zdf: live?.zdf ?? quote?.zdf ?? row.zdf ?? null,
+          cm5: live?.cm5 ?? quote?.cm5 ?? row.cm5 ?? null,
+          cs: quote?.cs ?? row.cs ?? null,
           strength: score?.scoreRel ?? null,
           strengthAbs: score?.scoreAbs ?? null,
           strengthGrade: score?.grade || '',
@@ -3610,6 +3650,21 @@ const STList: React.FC<STListProps> = ({
             if (left === right) return 0;
             return t === 1 ? (left > right ? 1 : -1) : (left < right ? 1 : -1);
           });
+        } else if (keys[0] === 'zdf' || keys[0] === 'cm5' || keys[0] === 'chg10d') {
+          // 涨幅类：无值沉底，不让 -- 混进 0% 一起排
+          const k = keys[0];
+          const t = sortTypes[k];
+          list.sort((a: any, b: any) => {
+            const left = a[k];
+            const right = b[k];
+            if (left == null && right == null) return 0;
+            if (left == null) return 1;
+            if (right == null) return -1;
+            const l = Number(left) || 0;
+            const r = Number(right) || 0;
+            if (l === r) return 0;
+            return t === 1 ? (l > r ? 1 : -1) : (l < r ? 1 : -1);
+          });
         } else {
           list.sort((a: any, b: any) => {
             const left = Number(a[keys[0]]) || 0;
@@ -3632,7 +3687,7 @@ const STList: React.FC<STListProps> = ({
       list = sortItems(list, keys[0], sortTypes[keys[0]]);
     }
     return list;
-  }, [filterStocks, sortTypes, nameFilter, sortItems, displayMode, leaderData, leaderDisplayCount, riskData, riskDisplayCount, signalData, signalDisplayCount, mainInData, mainInDisplayCount, shortScoreData, shortScoreFilterEnabled, shortScoreFilterScore, shortScoreFilterBeforeDays, shortScoreFilterWindowDayList, shortScoreRsiFilterEnabled, shortScoreRsiFilterScore, shortScoreShowNotListed, shortScoreSeries, scoreStale, isFavorited, signalOfShortScoreRow, strengthScores]);
+  }, [filterStocks, sortTypes, nameFilter, sortItems, displayMode, leaderData, leaderDisplayCount, riskData, riskDisplayCount, signalData, signalDisplayCount, mainInData, mainInDisplayCount, shortScoreData, shortScoreFilterEnabled, shortScoreFilterScore, shortScoreFilterBeforeDays, shortScoreFilterWindowDayList, shortScoreRsiFilterEnabled, shortScoreRsiFilterScore, shortScoreShowNotListed, shortScoreSeries, scoreStale, isFavorited, signalOfShortScoreRow, strengthScores, stocks, intradayQuoteByCode]);
 
   /**
    * 实际渲染的列表：按「排除科创板+北交所」「市值区间」和「名字过滤」过滤（对所有展示模式生效）
@@ -3677,7 +3732,7 @@ const STList: React.FC<STListProps> = ({
   );
 
   /**
-   * 「K线形态 / RSI形态 / 买入信号 / 板块」表头勾选过滤（仅短线评分列表）
+   * 「K线形态 / RSI形态 / 买入信号 / 板块 / 自定义标签」表头勾选过滤（仅短线评分列表）
    *
    * 决定列表显示哪些行，**同时收缩形态识别候选池**：
    * 「交易模式 / 当日形态」只处理过滤后可见的股票（见下方 collectVisibleItems / todayScoreCount / scorePoolCodesRef）。
@@ -3692,16 +3747,33 @@ const STList: React.FC<STListProps> = ({
       buy: shortScoreBuyFilterEnabled,
       // 板块筛选：股票所属板块与勾选板块有交集即显示，只看前 3 个（与列展示、表头统计同口径）
       boards: shortScoreBoards.length ? new Set(shortScoreBoards) : null,
+      // 自定义标签筛选：命中任一所选标签即显示；同时勾选「无标签」时取并集
+      tags: shortScoreTagFilter.length ? new Set(shortScoreTagFilter) : null,
     }),
-    [shortScoreKlineShapes, shortScoreRsiShapes, shortScoreBuyFilterEnabled, shortScoreBoards]
+    [shortScoreKlineShapes, shortScoreRsiShapes, shortScoreBuyFilterEnabled, shortScoreBoards, shortScoreTagFilter]
   );
 
   /** 是否有任一表头勾选过滤生效（决定是否要收缩评分池） */
-  const headerFilterActive = !!(headerFilter.shapes || headerFilter.rsiShapes || headerFilter.buy || headerFilter.boards);
+  const headerFilterActive = !!(
+    headerFilter.shapes ||
+    headerFilter.rsiShapes ||
+    headerFilter.buy ||
+    headerFilter.boards ||
+    headerFilter.tags
+  );
 
-  /** 单行是否被表头勾选过滤挡住（收藏的股票一律放行） */
+  /** 单行是否被表头勾选过滤挡住（自定义标签对收藏股也生效；其它筛选下收藏股一律放行） */
   const isHiddenByHeaderFilter = React.useCallback(
     (row: any): boolean => {
+      const tagSet = headerFilter.tags;
+      if (tagSet) {
+        const rowTags = favoriteTagsByCode[codeOfListItem(row)] || [];
+        const wantsNone = tagSet.has(TAG_FILTER_NONE);
+        const matched = rowTags.some((tag) => tagSet.has(tag)) || (wantsNone && rowTags.length === 0);
+        if (!matched) {
+          return true;
+        }
+      }
       if (isFavorited(row)) {
         return false;
       }
@@ -3727,7 +3799,7 @@ const STList: React.FC<STListProps> = ({
       }
       return false;
     },
-    [isFavorited, headerFilter, isJumpBuyRow, stockBankuaisMap, stockIndustryMap]
+    [isFavorited, headerFilter, isJumpBuyRow, stockBankuaisMap, stockIndustryMap, favoriteTagsByCode]
   );
 
   const displayList = React.useMemo(() => {
@@ -3796,6 +3868,12 @@ const STList: React.FC<STListProps> = ({
     setCurrentPage(1);
   }, []);
 
+  /** 自定义标签勾选后统一回到第 1 页 */
+  const handleTagFilterChange = useCallback((next: string[]) => {
+    setShortScoreTagFilter(next);
+    setCurrentPage(1);
+  }, []);
+
   /**
    * 列表诊断日志：点「短线评分」后仍找不到某只股票时，用它定位是哪一层把行过滤掉的
    * （评分池完整、结果行都在，但展示层又少了一半时，看这行日志即可）
@@ -3815,6 +3893,7 @@ const STList: React.FC<STListProps> = ({
         ` RSI形态过滤=${shortScoreRsiShapes.length ? shortScoreRsiShapes.join('/') : '无'}` +
         ` 买入信号过滤=${shortScoreBuyFilterEnabled ? `Δ≥${shortScoreBuyFilterDelta}且评分≥${shortScoreBuyFilterScore}` : '无'}` +
         ` 板块过滤=${shortScoreBoards.length ? shortScoreBoards.join('/') : '无'}` +
+        ` 标签过滤=${shortScoreTagFilter.length ? shortScoreTagFilter.join('/') : '无'}` +
         ` 均线=${maPeriods.length ? maPeriods.map((p) => `MA${p}`).join('/') : '无'}` +
         ` 区间=${maBandSel || '无'} 名字过滤="${nameFilter}"`
     );
@@ -3829,6 +3908,7 @@ const STList: React.FC<STListProps> = ({
     shortScoreBuyFilterDelta,
     shortScoreBuyFilterScore,
     shortScoreBoards,
+    shortScoreTagFilter,
     shortScoreLoading,
     todayScoreLoading,
     excludeStarBse,
@@ -4201,6 +4281,51 @@ const STList: React.FC<STListProps> = ({
   const displayListRef = React.useRef<any[]>([]);
   displayListRef.current = displayList as any[];
 
+  /**
+   * 非训练模式：当前页股票的实时分时行情（涨幅 / 5分钟涨速）
+   *
+   * 与训练推进链路分开：训练模式用 intradayTrendsRef 按 trainTime 截断计算，
+   * 非训练模式用当日分时推送，交易时段每根分时到达都会刷新列表对应行。
+   */
+  // 换训练日 / 切换模式时清掉上一日的实时行情，避免串台
+  useEffect(() => {
+    setIntradayQuoteByCode({});
+  }, [ontrain, trainDate]);
+
+  /** 当前页股票代码串：代码不变时不重连 SSE（行情更新只改显示值） */
+  const realtimeTrendCodesKey = React.useMemo(() => {
+    if (ontrain || displayMode !== 'shortScore') {
+      return '';
+    }
+    return (displayList as any[])
+      .slice((currentPage - 1) * pageSize, currentPage * pageSize)
+      .map((row) => codeOfListItem(row))
+      .filter(Boolean)
+      .join(',');
+  }, [ontrain, displayMode, displayList, currentPage, pageSize]);
+
+  useEffect(() => {
+    if (!realtimeTrendCodesKey) {
+      return () => {};
+    }
+    const pushes = realtimeTrendCodesKey
+      .split(',')
+      .filter(Boolean)
+      .map((code) =>
+        Helpers.Stock.SingleStockTrendPush(codeToTrendSecid(code), (trends) => {
+          const quote = Helpers.Stock.CalcIntradayQuote(trends);
+          setIntradayQuoteByCode((prev) => {
+            const old = prev[code];
+            if (old && old.zdf === quote.zdf && old.cm5 === quote.cm5) {
+              return prev;
+            }
+            return { ...prev, [code]: quote };
+          });
+        })
+      );
+    return () => pushes.forEach((p) => p.close());
+  }, [realtimeTrendCodesKey]);
+
   useEffect(() => {
     if (!ontrain || !trainDate || displayMode !== 'shortScore') {
       return () => {};
@@ -4241,12 +4366,18 @@ const STList: React.FC<STListProps> = ({
           if (canceled || seq !== intradaySeqRef.current || row.error) {
             return;
           }
-          // 只覆盖「只依赖K线」的展示字段，综合分/等级等整轮评分结果保持不动
+          // 训练推进同样用「当前时刻为止」的分时算涨幅 / 涨速，不能把收盘数据提前带到盘中
+          const quote = Helpers.Stock.CalcIntradayQuote(
+            TrainFilter.CutTrendsByClock(intradayTrendsRef.current[codeToTrendSecid(row.code)] || [], trainTime || '')
+          );
+          // 只覆盖「只依赖K线/分时」的展示字段，综合分/等级等整轮评分结果保持不动
           setShortScoreData((prev) =>
             prev.map((r) =>
               r.code === row.code
                 ? {
                     ...r,
+                    zdf: quote.zdf,
+                    cm5: quote.cm5,
                     intraday: row.intraday,
                     klineShape: row.klineShape,
                     klineYin: row.klineYin,
@@ -4278,6 +4409,149 @@ const STList: React.FC<STListProps> = ({
     intradayTrendsRef.current = {};
     intradayKlinesRef.current = {};
   }, [trainDate, ontrain]);
+
+  /**
+   * 交易模式「股票名称」表头里的板块筛选面板
+   *
+   * 板块列改为名称后的标签展示后，筛选入口仍保留在表头：
+   * 勾选逻辑（shortScoreBoards / isHiddenByHeaderFilter / scorePoolCodes）完全不变。
+   */
+  const boardFilterOverlay = (
+    <div className={styles.shapeFilterPanel} onClick={(e) => e.stopPropagation()}>
+      {/* 板块阶段判定状态：「启动」需连续 3 日板块效应，是滞后 2 日的复盘标签 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '2px 4px 6px',
+          fontSize: 10,
+          color: 'var(--hint-color)',
+        }}
+        title="板块效应启动判定：成分池只用当日强势股快照、只对计数做 EMA、阈值全部为当日横截面分位、资金项反向、分时特征不进质量分。只用 110 个行业与 T 日及之前数据；启动标签连续 3 日确认，天然滞后 2 日，属复盘标签而非买点"
+      >
+        <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+          {boardStageLoading
+            ? '板块阶段判定中…'
+            : boardStageInfo || '板块阶段未判定（短线评分完成后自动计算）'}
+        </span>
+        <a onClick={() => setBoardStageNonce((n) => n + 1)}>
+          <SyncOutlined spin={boardStageLoading} /> 重算
+        </a>
+      </div>
+      {(() => {
+        const stages = Object.values(boardStageMap)
+          .filter((s) => s.start || s.s2_candidate)
+          .sort((a, b) => Number(b.start) - Number(a.start) || b.quality - a.quality)
+          .slice(0, 12);
+        if (!stages.length) {
+          return null;
+        }
+        return (
+          <div
+            style={{
+              padding: '4px',
+              marginBottom: 6,
+              border: '1px solid var(--border-color)',
+              borderRadius: 4,
+              maxHeight: 180,
+              overflowY: 'auto',
+            }}
+          >
+            <div style={{ fontSize: 10, color: 'var(--hint-color)', marginBottom: 2 }}>
+              当日板块效应候选（110 行业口径，启动优先）· 三角色只标注关注对象，不是买点
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+              {stages.map((s) => (
+                <span
+                  key={s.industry}
+                  style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
+                  {s.industry}
+                  <BoardStageMark stage={s} compact />
+                  <BoardRoleChips roles={s.roles} flags={s.role_flags} />
+                </span>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+      <div style={{ padding: '0 4px 4px', fontSize: 10, color: 'var(--hint-color)' }}>
+        {industryBoardScope
+          ? '筛选项按 110 行业口径聚合（与板块效应判定同源），启动行业置顶'
+          : '判定数据未就绪：暂按东财「所属板块」前 3 个聚合'}
+      </div>
+      <div className={styles.shapeFilterActions}>
+        <Checkbox
+          checked={boardFilterItems.length > 0 && shortScoreBoards.length === boardFilterItems.length}
+          indeterminate={shortScoreBoards.length > 0 && shortScoreBoards.length < boardFilterItems.length}
+          onChange={(e) =>
+            handleBoardFilterChange(e.target.checked ? boardFilterItems.map((o) => o.value) : [])
+          }
+        >
+          全选
+        </Checkbox>
+        <a onClick={() => handleBoardFilterChange([])}>清空</a>
+      </div>
+      <Checkbox.Group
+        value={shortScoreBoards}
+        onChange={(v) => handleBoardFilterChange((v as string[]) || [])}
+        className={styles.shapeFilterList}
+      >
+        {boardFilterItems.map((o) => (
+          <Checkbox
+            key={o.value}
+            value={o.value}
+            disabled={!o.count && shortScoreBoards.indexOf(o.value) < 0}
+          >
+            {o.label}
+            <span className={styles.shapeFilterCount}>({o.count})</span>
+            {boardStageMap[o.label] ? <BoardStageMark stage={boardStageMap[o.label]} /> : null}
+          </Checkbox>
+        ))}
+      </Checkbox.Group>
+    </div>
+  );
+
+  /** 交易模式「自定义标签」表头筛选面板：多选，命中任一标签即显示；「无标签」取未打标签的股票 */
+  const tagFilterOverlay = (
+    <div className={styles.shapeFilterPanel} onClick={(e) => e.stopPropagation()}>
+      <div className={styles.shapeFilterActions}>
+        <Checkbox
+          checked={
+            customTagFilterOptions.length > 0 && shortScoreTagFilter.length === customTagFilterOptions.length + 1
+          }
+          indeterminate={shortScoreTagFilter.length > 0 && shortScoreTagFilter.length < customTagFilterOptions.length + 1}
+          onChange={(e) =>
+            handleTagFilterChange(
+              e.target.checked
+                ? [TAG_FILTER_NONE, ...customTagFilterOptions.map((o) => o.value)]
+                : []
+            )
+          }
+        >
+          全选
+        </Checkbox>
+        <a onClick={() => handleTagFilterChange([])}>清空</a>
+      </div>
+      <Checkbox.Group
+        value={shortScoreTagFilter}
+        onChange={(v) => handleTagFilterChange((v as string[]) || [])}
+        className={styles.shapeFilterList}
+      >
+        <Checkbox value={TAG_FILTER_NONE}>
+          无标签
+          <span className={styles.shapeFilterCount}>({customTagUntaggedCount})</span>
+        </Checkbox>
+        {customTagFilterOptions.map((o) => (
+          <Checkbox key={o.value} value={o.value}>
+            {o.label}
+            <span className={styles.shapeFilterCount}>({o.count})</span>
+          </Checkbox>
+        ))}
+      </Checkbox.Group>
+    </div>
+  );
 
   return (
     <>
@@ -4857,7 +5131,84 @@ const STList: React.FC<STListProps> = ({
         </Row>
       ) : displayMode === 'shortScore' ? (
         <Row className={styles.header}>
-          <Col span={6}>股票名称</Col>
+          <Col span={5}>
+            <span
+              className={styles.klineShapeHeader}
+              title="板块列已移除；板块筛选入口保留在此处：点漏斗可按行业勾选过滤（Excel 式多选，同时决定列表显示与形态识别候选池）"
+            >
+              <span className={styles.klineShapeHeaderText}>股票名称</span>
+              <Dropdown
+                trigger={['click']}
+                placement="bottomLeft"
+                overlayClassName={(styles as any).shapeFilterOverlay}
+                overlay={boardFilterOverlay}
+              >
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<FilterOutlined />}
+                  className={classNames(styles.filterbtn, { [styles.filterbtnActive]: shortScoreBoards.length > 0 })}
+                  title={
+                    shortScoreBoards.length
+                      ? `已按 ${shortScoreBoards.length} 个板块过滤（点击修改）；同时缩小「交易模式 / 当日形态」的候选股票`
+                      : '按所属行业 / 板块勾选过滤（Excel 式多选，属于任一所选板块即显示）；同时决定列表显示与形态识别候选池'
+                  }
+                />
+              </Dropdown>
+            </span>
+          </Col>
+          <Col span={3}>
+            <span
+              className={styles.klineShapeHeader}
+              title="右侧单股面板给收藏股打的自定义标签；点漏斗可按标签勾选过滤，命中任一即显示，也可筛选「无标签」"
+            >
+              <span className={styles.klineShapeHeaderText}>自定义标签</span>
+              <Dropdown
+                trigger={['click']}
+                placement="bottomLeft"
+                overlayClassName={(styles as any).shapeFilterOverlay}
+                overlay={tagFilterOverlay}
+              >
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<FilterOutlined />}
+                  className={classNames(styles.filterbtn, {
+                    [styles.filterbtnActive]: shortScoreTagFilter.length > 0,
+                  })}
+                  title={
+                    shortScoreTagFilter.length
+                      ? `已按 ${shortScoreTagFilter.length} 个标签过滤（点击修改）`
+                      : '按自定义标签勾选过滤（多选，命中任一即显示，支持「无标签」）'
+                  }
+                />
+              </Dropdown>
+            </span>
+          </Col>
+          <Col
+            span={2}
+            style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            title="当日涨跌幅：由当日分时最新价相对昨收（首根分时 last）计算，交易时段实时刷新；点击表头排序"
+          >
+            涨幅
+            <Button size="small" type="text" icon={sortTypes.zdf == 1 ? <CaretUpOutlined /> : sortTypes.zdf == 2 ? <CaretDownOutlined /> : <CaretRightOutlined />} className={styles.sortbtn} onClick={() => updateSortType('zdf')} />
+          </Col>
+          <Col
+            span={2}
+            style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            title="5分钟涨速：由当日分时最新价相对 5 分钟前分时点计算，交易时段实时刷新；点击表头排序"
+          >
+            5分钟涨速
+            <Button size="small" type="text" icon={sortTypes.cm5 == 1 ? <CaretUpOutlined /> : sortTypes.cm5 == 2 ? <CaretDownOutlined /> : <CaretRightOutlined />} className={styles.sortbtn} onClick={() => updateSortType('cm5')} />
+          </Col>
+          <Col
+            span={2}
+            style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            title="近10个交易日涨幅（%）：按评分基准日前的日K计算，不引入未来数据；点击表头排序"
+          >
+            近10日涨幅
+            <Button size="small" type="text" icon={sortTypes.chg10d == 1 ? <CaretUpOutlined /> : sortTypes.chg10d == 2 ? <CaretDownOutlined /> : <CaretRightOutlined />} className={styles.sortbtn} onClick={() => updateSortType('chg10d')} />
+          </Col>
           <Col
             span={2}
             style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
@@ -4877,7 +5228,7 @@ const STList: React.FC<STListProps> = ({
             RSI
             <Button size="small" type="text" icon={sortTypes.rsiScore == 1 ? <CaretUpOutlined /> : sortTypes.rsiScore == 2 ? <CaretDownOutlined /> : <CaretRightOutlined />} className={styles.sortbtn} onClick={() => updateSortType('rsiScore')} />
           </Col>
-          <Col span={4} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <Col span={2} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             <span
               className={styles.klineShapeHeader}
               title="RSI 评分逻辑识别出的「当日」形态：超买回踩企稳/回踩中、超卖反转、金叉、死叉、金叉在即、修复中、多头/空头排列、超买钝化。点漏斗可勾选形态过滤（Excel 式，同时决定列表显示与形态识别候选池：勾选后「交易模式 / 当日形态」只处理可见的股票）"
@@ -4942,7 +5293,7 @@ const STList: React.FC<STListProps> = ({
               </Dropdown>
             </span>
           </Col>
-          <Col span={4} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <Col span={2} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             <span className={styles.klineShapeHeader} title="最新交易日的单根K线形态（复用技术形态识别：宝剑线/十字星/黄昏星/启明星/铁锤线/海绵宝宝…）。十字星=小实体且上下影线差不多长，上影线长于下影线=黄昏星，下影线长于上影线=启明星。点漏斗可勾选形态过滤（Excel 式，同时决定列表显示与形态识别候选池：勾选后「交易模式 / 当日形态」只处理可见的股票）。排序：先阳线后阴线；阳线按 铁锤线 > 倒宝剑线 > 十字星 > 黄昏星 > 启明星 > 螺旋桨 > 纺锤线 > 地线宝宝 > 中海绵宝宝 > 大海绵宝宝 > 天线宝宝 > 倒铁锤线 > 宝剑线，阴线按 倒宝剑线 > 十字星 > 黄昏星 > 启明星 > 铁锤线 > 螺旋桨 > 纺锤线 > 宝剑线 > 倒铁锤线 > 地线宝宝 > 天线宝宝 > 中海绵宝宝 > 大海绵宝宝；同一形态内再按（下影-上影）从小到大，仍相同按K线实体大小。">
               <span className={styles.klineShapeHeaderText}>K线形态</span>
               <Dropdown
@@ -5017,135 +5368,6 @@ const STList: React.FC<STListProps> = ({
                 className={styles.sortbtn}
                 onClick={() => updateSortType(KLINE_SHAPE_SORT_KEY)}
               />
-            </span>
-          </Col>
-          <Col span={4} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            <span
-              className={styles.klineShapeHeader}
-              title="股票所属行业 / 板块。有板块效应判定数据时，列头聚合、筛选与行内展示统一按判定同源的 110 行业口径（stock_basic.industry，每只股票一个行业），东财「所属板块」只作为次要参考显示前 3 个；判定未就绪时回退到东财 slist 前 3 个口径。行业名后的「冷/启动/延续/退潮」是四态阶段、「启动」是复盘标签、「质量xx」是封板质量分（只用 T 日及之前数据，滞后约 2 日，不是买点）。点漏斗可按行业勾选过滤（Excel 式多选；同时决定列表显示与形态识别候选池：勾选后「交易模式 / 当日形态」只处理可见的股票）"
-            >
-              <span className={styles.klineShapeHeaderText}>所属板块</span>
-              <Dropdown
-                trigger={['click']}
-                placement="bottomLeft"
-                overlayClassName={styles.shapeFilterOverlay}
-                overlay={
-                  <div className={styles.shapeFilterPanel} onClick={(e) => e.stopPropagation()}>
-                    {/* 板块阶段判定状态：「启动」需连续 3 日板块效应，是滞后 2 日的复盘标签 */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '2px 4px 6px',
-                        fontSize: 10,
-                        color: 'var(--hint-color)',
-                      }}
-                      title="板块效应启动判定：成分池只用当日强势股快照、只对计数做 EMA、阈值全部为当日横截面分位、资金项反向、分时特征不进质量分。只用 110 个行业与 T 日及之前数据；启动标签连续 3 日确认，天然滞后 2 日，属复盘标签而非买点"
-                    >
-                      <span style={{ flex: '1 1 auto', minWidth: 0 }}>
-                        {boardStageLoading
-                          ? '板块阶段判定中…'
-                          : boardStageInfo || '板块阶段未判定（短线评分完成后自动计算）'}
-                      </span>
-                      <a onClick={() => setBoardStageNonce((n) => n + 1)}>
-                        <SyncOutlined spin={boardStageLoading} /> 重算
-                      </a>
-                    </div>
-                    {/*
-                      这里单列当日「板块效应候选 / 启动」行业：下方复选框只统计当前结果里出现过的行业，
-                      启动行业若没有成份股落在当前列表，仍要能在这里看到。
-                    */}
-                    {(() => {
-                      const stages = Object.values(boardStageMap)
-                        .filter((s) => s.start || s.s2_candidate)
-                        .sort((a, b) => Number(b.start) - Number(a.start) || b.quality - a.quality)
-                        .slice(0, 12);
-                      if (!stages.length) {
-                        return null;
-                      }
-                      return (
-                        <div
-                          style={{
-                            padding: '4px',
-                            marginBottom: 6,
-                            border: '1px solid var(--border-color)',
-                            borderRadius: 4,
-                            maxHeight: 180,
-                            overflowY: 'auto',
-                          }}
-                        >
-                          <div style={{ fontSize: 10, color: 'var(--hint-color)', marginBottom: 2 }}>
-                            当日板块效应候选（110 行业口径，启动优先）· 三角色只标注关注对象，不是买点
-                          </div>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
-                            {stages.map((s) => (
-                              <span
-                                key={s.industry}
-                                style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                              >
-                                {s.industry}
-                                <BoardStageMark stage={s} compact />
-                                <BoardRoleChips roles={s.roles} flags={s.role_flags} />
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })()}
-                    <div style={{ padding: '0 4px 4px', fontSize: 10, color: 'var(--hint-color)' }}>
-                      {industryBoardScope
-                        ? '筛选项按 110 行业口径聚合（与板块效应判定同源），启动行业置顶'
-                        : '判定数据未就绪：暂按东财「所属板块」前 3 个聚合'}
-                    </div>
-                    <div className={styles.shapeFilterActions}>
-                      <Checkbox
-                        checked={
-                          boardFilterItems.length > 0 && shortScoreBoards.length === boardFilterItems.length
-                        }
-                        indeterminate={
-                          shortScoreBoards.length > 0 && shortScoreBoards.length < boardFilterItems.length
-                        }
-                        onChange={(e) =>
-                          handleBoardFilterChange(e.target.checked ? boardFilterItems.map((o) => o.value) : [])
-                        }
-                      >
-                        全选
-                      </Checkbox>
-                      <a onClick={() => handleBoardFilterChange([])}>清空</a>
-                    </div>
-                    <Checkbox.Group
-                      value={shortScoreBoards}
-                      onChange={(v) => handleBoardFilterChange((v as string[]) || [])}
-                      className={styles.shapeFilterList}
-                    >
-                      {boardFilterItems.map((o) => (
-                        <Checkbox
-                          key={o.value}
-                          value={o.value}
-                          disabled={!o.count && shortScoreBoards.indexOf(o.value) < 0}
-                        >
-                          {o.label}
-                          <span className={styles.shapeFilterCount}>({o.count})</span>
-                          {boardStageMap[o.label] ? <BoardStageMark stage={boardStageMap[o.label]} /> : null}
-                        </Checkbox>
-                      ))}
-                    </Checkbox.Group>
-                  </div>
-                }
-              >
-                <Button
-                  size="small"
-                  type="text"
-                  icon={<FilterOutlined />}
-                  className={classNames(styles.filterbtn, { [styles.filterbtnActive]: shortScoreBoards.length > 0 })}
-                  title={
-                    shortScoreBoards.length
-                      ? `已按 ${shortScoreBoards.length} 个板块过滤（点击修改）；同时缩小「交易模式 / 当日形态」的候选股票`
-                      : '按所属板块勾选过滤（Excel 式多选，属于任一所选板块即显示）；同时决定列表显示与形态识别候选池：勾选后「交易模式 / 当日形态」只处理可见的股票'
-                  }
-                />
-              </Dropdown>
             </span>
           </Col>
         </Row>
@@ -5393,7 +5615,7 @@ const STList: React.FC<STListProps> = ({
                   boxShadow: isPanelActive ? 'inset 2px 0 0 #1890ff' : undefined,
                 }}
               >
-                <Col span={6} style={{ cursor: 'pointer' }} onClick={() => setPanelCode(s.code)}>
+                <Col span={5} style={{ cursor: 'pointer' }} onClick={() => setPanelCode(s.code)}>
                   <div
                     title={`${rowName}（点击在右侧面板查看核心题材与日K线）`}
                     style={{
@@ -5430,8 +5652,9 @@ const STList: React.FC<STListProps> = ({
                     <WatchlistTag meta={watchlistMetaByCode[rowCode]} />
                     <StockRoleTag role={roleByCode[rowCode]} />
                     {strongTagOf(s)}
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{rowName}</span>
-                    <FavoriteTagsTag tags={favoriteTagsByCode[rowCode]} />
+                    <span style={{ flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {rowName}
+                    </span>
                     {newEntryCodes.has(s.code) && (
                       <span
                         className={styles.newEntryTag}
@@ -5443,6 +5666,51 @@ const STList: React.FC<STListProps> = ({
                       </span>
                     )}
                   </div>
+                </Col>
+                <Col
+                  span={3}
+                  style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
+                  <FavoriteTagsTag tags={favoriteTagsByCode[rowCode]} />
+                </Col>
+                <Col
+                  span={2}
+                  style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  title={s.zdf == null ? '未取到当日分时涨跌幅' : `当日分时涨跌幅 ${Number(s.zdf).toFixed(2)}%`}
+                >
+                  {s.zdf == null ? (
+                    <span style={{ color: 'var(--reverse-text-color)' }}>--</span>
+                  ) : (
+                    <span className={Utils.GetValueColor(s.zdf).textClass}>
+                      {`${Number(s.zdf) > 0 ? '+' : ''}${Number(s.zdf).toFixed(2)}%`}
+                    </span>
+                  )}
+                </Col>
+                <Col
+                  span={2}
+                  style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  title={s.cm5 == null ? '未取到5分钟分时涨速' : `5分钟分时涨速 ${Number(s.cm5).toFixed(2)}%`}
+                >
+                  {s.cm5 == null ? (
+                    <span style={{ color: 'var(--reverse-text-color)' }}>--</span>
+                  ) : (
+                    <span className={Utils.GetValueColor(s.cm5).textClass}>
+                      {`${Number(s.cm5) > 0 ? '+' : ''}${Number(s.cm5).toFixed(2)}%`}
+                    </span>
+                  )}
+                </Col>
+                <Col
+                  span={2}
+                  style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  title={s.chg10d == null ? '未取到近10日涨幅' : `近10个交易日涨幅 ${Number(s.chg10d).toFixed(2)}%`}
+                >
+                  {s.chg10d == null ? (
+                    <span style={{ color: 'var(--reverse-text-color)' }}>--</span>
+                  ) : (
+                    <span className={Utils.GetValueColor(s.chg10d).textClass}>
+                      {`${Number(s.chg10d) > 0 ? '+' : ''}${Number(s.chg10d).toFixed(2)}%`}
+                    </span>
+                  )}
                 </Col>
                 <Col
                   span={2}
@@ -5488,7 +5756,7 @@ const STList: React.FC<STListProps> = ({
                   </span>
                 </Col>
                 <Col
-                  span={4}
+                  span={2}
                   title={[s.rsiPattern, s.error].filter(Boolean).join('｜') || undefined}
                   style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
                 >
@@ -5501,7 +5769,7 @@ const STList: React.FC<STListProps> = ({
                     <span style={{ color: 'var(--reverse-text-color)' }}>--</span>
                   )}
                 </Col>
-                <Col span={4} style={{ fontSize: 12 }}>
+                <Col span={2} style={{ fontSize: 12 }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <span
                       style={{ flex: '1 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
@@ -5525,61 +5793,6 @@ const STList: React.FC<STListProps> = ({
                       )}
                     </span>
                   </span>
-                </Col>
-                <Col
-                  span={4}
-                  style={{ fontSize: 11, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                >
-                  {(() => {
-                    // 有判定数据时按同一套 110 行业口径展示：行业名放最前并带「阶段 / 启动 / 质量分」标记，
-                    // 东财 slist 的前 3 个板块退为次要参考（不再决定列头聚合与过滤）。
-                    const industry = industryBoardScope ? stockIndustryMap[rowCode] : '';
-                    const industryStage = industry ? boardStageMap[industry] : undefined;
-                    const bks = stockBankuaisMap[rowCode];
-                    if (!industry && bks === undefined) {
-                      return (
-                        <span style={{ color: 'var(--hint-color)' }} title="所属行业取数中">
-                          …
-                        </span>
-                      );
-                    }
-                    if (!industry && !bks?.length) {
-                      return (
-                        <span style={{ color: 'var(--reverse-text-color)' }} title="未取到所属板块">
-                          --
-                        </span>
-                      );
-                    }
-                    const names = (bks || []).map((b) => b.name).slice(0, BOARD_COLUMN_LIMIT);
-                    if (industry) {
-                      return (
-                        <span
-                          title={`所属行业：${industry}；东财所属板块：${names.join('、') || '—'}`}
-                          style={{ whiteSpace: 'nowrap' }}
-                        >
-                          <span style={{ color: 'var(--main-text-color)' }}>{industry}</span>
-                          {industryStage ? <BoardStageMark stage={industryStage} compact /> : null}
-                          {names.length ? (
-                            <span style={{ color: 'var(--hint-color)' }}> · {names.join('、')}</span>
-                          ) : null}
-                        </span>
-                      );
-                    }
-                    // 判定数据未就绪：沿用东财 slist 前 3 个板块，名称能匹配上行业时也打标记
-                    return (
-                      <span title={`所属板块：${names.join('、')}`} style={{ whiteSpace: 'nowrap' }}>
-                        {(bks || []).slice(0, BOARD_COLUMN_LIMIT).map((b, idx) => (
-                          <React.Fragment key={`${b.code}-${idx}`}>
-                            {idx > 0 ? '、' : null}
-                            {b.name}
-                            {boardStageMap[b.name] ? (
-                              <BoardStageMark stage={boardStageMap[b.name]} compact />
-                            ) : null}
-                          </React.Fragment>
-                        ))}
-                      </span>
-                    );
-                  })()}
                 </Col>
               </Row>
             );

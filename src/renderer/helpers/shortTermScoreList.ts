@@ -13,7 +13,7 @@ import dayjs from 'dayjs';
  * 避免新增字段（如K线形态、是否放量、当日分时补全标记）在旧缓存上永远显示为空，
  * 也避免评分口径调整（如资金维度窗口 20 日 → 5 日）后继续用旧口径的分数。
  */
-export const SCORE_ROW_VERSION = 13;
+export const SCORE_ROW_VERSION = 14;
 
 /**
  * 短线评分统一使用的数据源（Tushare）
@@ -67,6 +67,8 @@ export interface ShortTermScoreRow {
   klineUpperShadow?: number;
   /** 最新交易日K线下影线长度（下影 / 近期平均影线，1=平均。用于同形态内排序） */
   klineLowerShadow?: number;
+  /** 近 10 个交易日涨幅（%），按评分基准日前的日K计算，不引入未来数据 */
+  chg10d?: number | null;
   /** 最新交易日是否放量 */
   volumeExpanded?: boolean;
   /** 行结构版本（用于淘汰旧缓存行，见 SCORE_ROW_VERSION） */
@@ -108,6 +110,8 @@ export function buildShortTermScoreRow(params: {
   klineUpperShadow?: number;
   /** 最新交易日K线下影线长度（下影 / 近期平均影线） */
   klineLowerShadow?: number;
+  /** 近 10 个交易日涨幅（%） */
+  chg10d?: number | null;
   /** 最新交易日是否放量 */
   volumeExpanded?: boolean;
   /** 当日K线由分时合成（「当日评分」） */
@@ -132,6 +136,7 @@ export function buildShortTermScoreRow(params: {
     klineSize,
     klineUpperShadow,
     klineLowerShadow,
+    chg10d,
     volumeExpanded,
     intraday,
     error,
@@ -159,6 +164,7 @@ export function buildShortTermScoreRow(params: {
     klineSize,
     klineUpperShadow,
     klineLowerShadow,
+    chg10d: chg10d ?? null,
     volumeExpanded: !!volumeExpanded,
     intraday: !!intraday,
     v: SCORE_ROW_VERSION,
@@ -243,6 +249,19 @@ export function isLatestVolumeExpanded(klines: Stock.KLineItem[]): boolean {
     return false;
   }
   return today / prev5 >= VOLUME_EXPAND_RATIO;
+}
+
+/** 近 N 个交易日涨幅（%）：用评分基准日（K线最后一根）收盘价对比 N 根之前的收盘价，不引入未来数据 */
+export function calcRecentChangePct(klines: Stock.KLineItem[], days = 10): number | null {
+  if (!klines || klines.length <= days) {
+    return null;
+  }
+  const last = Number(klines[klines.length - 1]?.sp);
+  const prev = Number(klines[klines.length - 1 - days]?.sp);
+  if (!last || !prev) {
+    return null;
+  }
+  return Number((((last - prev) / prev) * 100).toFixed(2));
 }
 
 /**
@@ -454,6 +473,7 @@ export function computeShortTermScoreForDate(params: {
     klineSize: latestShape?.size,
     klineUpperShadow: latestShape?.upperShadow,
     klineLowerShadow: latestShape?.lowerShadow,
+    chg10d: calcRecentChangePct(klines, 10),
     volumeExpanded: isLatestVolumeExpanded(klines),
     intraday,
   });

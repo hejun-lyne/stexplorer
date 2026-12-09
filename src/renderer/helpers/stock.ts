@@ -231,6 +231,42 @@ export async function UpdateStockDetail(secid: string) {
   }
 }
 
+/** 当日分时推导出的实时行情：涨幅按昨收算，涨速按最近 5 分钟分时点算 */
+export interface IntradayQuote {
+  current: number | null;
+  preClose: number | null;
+  zdf: number | null;
+  cm5: number | null;
+}
+
+/**
+ * 由当日分时计算涨幅 / 5分钟涨速
+ *
+ * - 昨收取第一根分时的 `last`（东财 trends2 首根 last 即昨收），不依赖日K；
+ * - 5分钟涨速用倒数第 6 根分时点作基准，分时按分钟连续，午休跨段也按交易分钟相邻处理；
+ * - 返回 null 表示分时不足或数据无效，列表应显示 `--`。
+ */
+export function CalcIntradayQuote(trends?: Stock.TrendItem[] | null): IntradayQuote {
+  const empty: IntradayQuote = { current: null, preClose: null, zdf: null, cm5: null };
+  const list = (trends || []).filter((t) => Number(t?.current) > 0);
+  if (!list.length) {
+    return empty;
+  }
+  const last = list[list.length - 1];
+  const current = Number(last.current) || 0;
+  const preClose = Number(list[0].last) || 0;
+  const prev5 = list[Math.max(0, list.length - 1 - 5)];
+  return {
+    current: current || null,
+    preClose: preClose || null,
+    zdf: preClose > 0 ? Number((((current - preClose) / preClose) * 100).toFixed(2)) : null,
+    cm5:
+      prev5 && Number(prev5.current) > 0
+        ? Number((((current - Number(prev5.current)) / Number(prev5.current)) * 100).toFixed(2))
+        : null,
+  };
+}
+
 export function SingleStockTrendPush(secid: string, callback: (trends: Stock.TrendItem[]) => void) {
   return new EastmoneySingleTrendsPush({
     secid,
