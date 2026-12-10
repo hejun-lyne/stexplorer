@@ -4819,6 +4819,39 @@ class TushareAPI:
     # ------------------ 涨跌停数据 ------------------
 
     @staticmethod
+    def get_stock_alerts(date: Optional[str] = None) -> List[Dict[str, Any]]:
+        """获取交易所异动提醒列表（stk_alert）
+
+        stk_alert 返回字段：ts_code, name, start_date, end_date, type
+        date 为空时取最新一批；训练模式由前端显式传入训练日（YYYYMMDD / YYYY-MM-DD）。
+        """
+        try:
+            pro = get_pro()
+            params: Dict[str, Any] = {}
+            target = str(date or "").strip()
+            if target:
+                params["trade_date"] = target.replace("-", "")
+            df = safe_api_call(pro.stk_alert, **params)
+            if isinstance(df, dict) and df.get("error"):
+                return df
+            if df is None or df.empty:
+                return []
+            alerts: List[Dict[str, Any]] = []
+            for _, row in df.iterrows():
+                ts_code = str(row.get("ts_code", ""))
+                alerts.append({
+                    "ts_code": ts_code,
+                    "code": ts_code.split(".")[0],
+                    "name": str(row.get("name", "")),
+                    "start_date": str(row.get("start_date", "")),
+                    "end_date": str(row.get("end_date", "")),
+                    "type": str(row.get("type", "")),
+                })
+            return alerts
+        except Exception as e:
+            return {"error": str(e)}
+
+    @staticmethod
     def get_limit_up_stocks(date: Optional[str] = None) -> List[Dict[str, Any]]:
         """获取涨停股票列表（limit_list，2000积分）
 

@@ -1409,6 +1409,8 @@ export interface ScoreStockDetailProps extends ScoreStockPanelProps {
   isFavorite?: boolean;
   /** 修改当前股票的标签 */
   onFavoriteTagsChange?: (tags: string[]) => void;
+  /** 当前股票的交易所异动提醒（stk_alert），由面板统一取数后传入 */
+  stockAlerts?: Services.Tushare.StockAlertItem[];
   /**
    * 由外层容器决定宽度（面板可拖动调整宽度 / 收起）
    *
@@ -1443,6 +1445,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   favoriteTags,
   isFavorite = false,
   onFavoriteTagsChange,
+  stockAlerts,
   fill = false,
 }) => {
   const isList = layout === 'list';
@@ -2386,6 +2389,34 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
         ) : null}
       </div>
 
+      {/* 股票名字下方的交易所异动提醒（stk_alert）：无数据时不占位 */}
+      {stockAlerts?.length ? (
+        <div
+          style={{
+            marginTop: isList ? 0 : 2,
+            fontSize: isList ? 10 : 11,
+            lineHeight: 1.5,
+            color: '#fa8c16',
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+          title={stockAlerts
+            .map((a) => `${a.type || '异动提醒'} ${a.start_date || ''} ~ ${a.end_date || ''}`)
+            .join('；')}
+        >
+          <span style={{ fontWeight: 600 }}>异动：</span>
+          {stockAlerts
+            .slice(0, 2)
+            .map((a) => {
+              const range = [a.start_date, a.end_date].filter(Boolean).join(' ~ ');
+              return `${a.type || '异动提醒'}${range ? ` ${range}` : ''}`;
+            })
+            .join('；')}
+          {stockAlerts.length > 2 ? ` 等${stockAlerts.length}条` : ''}
+        </div>
+      ) : null}
+
       {showIntro ? (
         <div style={{ marginTop: 8 }}>
           <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>核心题材</div>
@@ -2774,6 +2805,32 @@ const ScoreStockPanel: React.FC<ScoreStockPanelProps> = ({
     Utils.SetStorage(PANEL_TAG_FILTER_KEY, next);
   }, []);
 
+  /**
+   * 交易所异动提醒（stk_alert）：面板启动时取一次，按 6 位代码建索引；
+   * 训练模式按训练日查询，非训练模式取最新一批。取数失败静默忽略。
+   */
+  const [alertByCode, setAlertByCode] = useState<Record<string, Services.Tushare.StockAlertItem[]>>({});
+  useEffect(() => {
+    let canceled = false;
+    Services.Tushare.GetStockAlertsFromTushare(trainDate || undefined).then((list) => {
+      if (canceled || !Array.isArray(list)) {
+        return;
+      }
+      const map: Record<string, Services.Tushare.StockAlertItem[]> = {};
+      list.forEach((item) => {
+        const c = normalizeFavoriteCode(item.code);
+        if (!c) {
+          return;
+        }
+        (map[c] ||= []).push(item);
+      });
+      setAlertByCode(map);
+    });
+    return () => {
+      canceled = true;
+    };
+  }, [trainDate]);
+
   /** 单股模式：给当前已收藏股票打标签 */
   const currentCode = normalizeFavoriteCode(code);
   const isCurrentFavorite = favoriteCodes.includes(currentCode);
@@ -3015,6 +3072,7 @@ const ScoreStockPanel: React.FC<ScoreStockPanelProps> = ({
         favoriteTags={currentTags}
         isFavorite={isCurrentFavorite}
         onFavoriteTagsChange={changeCurrentTags}
+        stockAlerts={alertByCode[currentCode]}
       />
     ) : (
       <aside
@@ -3046,6 +3104,7 @@ const ScoreStockPanel: React.FC<ScoreStockPanelProps> = ({
             ratio={ratio}
             onRatioChange={changeRatio}
             favoriteTags={s.tags}
+            stockAlerts={alertByCode[s.code]}
           />
         ))
       ) : (

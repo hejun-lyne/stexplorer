@@ -71,6 +71,7 @@ const TRAIN_AS_OF_PARAM: Record<string, string> = {
   get_block_trade: 'date',
   get_repurchase: 'date',
   get_stk_shock: 'date',
+  get_stock_alerts: 'date',
   get_hk_hold: 'date',
   get_strong_stocks: 'date',
   get_strong_pool: 'date',
@@ -1334,6 +1335,41 @@ export async function GetBankuaiStocksFromTushare(
 }
 
 // ==================== 涨停跌停数据 ====================
+
+/** 交易所异动提醒（stk_alert） */
+export interface StockAlertItem {
+  ts_code: string;
+  code: string;
+  name: string;
+  start_date: string;
+  end_date: string;
+  type: string;
+}
+
+/** 获取异动提醒列表：非训练取最新一批，训练模式由 callTushare 注入训练日 */
+export async function GetStockAlertsFromTushare(date?: string): Promise<StockAlertItem[]> {
+  try {
+    const params: any = {};
+    if (date) {
+      params.date = date;
+    }
+    const result = await callTushare('get_stock_alerts', params, { silent: true });
+    if (!Array.isArray(result)) {
+      return [];
+    }
+    return result.map((item: any) => ({
+      ts_code: String(item?.ts_code || ''),
+      code: String(item?.code || String(item?.ts_code || '').split('.')[0]),
+      name: String(item?.name || ''),
+      start_date: String(item?.start_date || ''),
+      end_date: String(item?.end_date || ''),
+      type: String(item?.type || ''),
+    }));
+  } catch {
+    // 异动提醒只是辅助提示，取数失败静默忽略，不阻塞面板
+    return [];
+  }
+}
 
 export async function GeZTStocksFromTushare(pageSize = 20, date?: string): Promise<any> {
   try {
