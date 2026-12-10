@@ -1701,26 +1701,38 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     trendsDayRef.current = '';
     stockTrendReadyRef.current = false;
     setStockTrendReady(false);
-    setTrends([]);
     setTrendError('');
-    setTrendLoading(true);
+    // 当日分时先读缓存：列表模式下多只股票能立刻出图，不必等接口串行返回
+    const cached = trainDate ? [] : Services.Stock.GetCachedIntradayTrend(secid);
+    setTrends(cached);
+    if (cached.length) {
+      stockTrendReadyRef.current = true;
+      setStockTrendReady(true);
+    }
+    setTrendLoading(!cached.length);
+
+    const applyTrends = (list: Stock.TrendItem[]) => {
+      if (canceled || !list?.length) {
+        return;
+      }
+      trendsDayRef.current = trainDate || '';
+      setTrends(list);
+      // 实时分时已经落地：此时才允许加载叠加指数，避免指数失败抢占/阻塞取数链
+      if (!trainDate && !stockTrendReadyRef.current) {
+        stockTrendReadyRef.current = true;
+        setStockTrendReady(true);
+      }
+    };
+
+    // 缓存命中后接口会在后台刷新，成功写回缓存时通过订阅把最新分时推给面板
+    const unsubscribe = trainDate ? undefined : Services.Stock.SubscribeIntradayTrend(secid, applyTrends);
     const loader: Promise<Stock.TrendItem[]> = trainDate
       ? Services.Stock.requestHistTrends(secid, trainDate.replace(/-/g, ''))
-      : Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, secid).then(
+      : Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, secid, { preferCache: true }).then(
           (r: any) => (r?.trends || []) as Stock.TrendItem[]
         );
     Promise.resolve(loader)
-      .then((list) => {
-        if (!canceled) {
-          trendsDayRef.current = trainDate || '';
-          setTrends(list || []);
-          // 实时分时已经落地：此时才允许加载叠加指数，避免指数失败抢占/阻塞取数链
-          if (!trainDate && !stockTrendReadyRef.current && (list || []).length) {
-            stockTrendReadyRef.current = true;
-            setStockTrendReady(true);
-          }
-        }
-      })
+      .then(applyTrends)
       .catch((e: any) => {
         if (!canceled) {
           setTrendError(e?.message || '分时取数失败');
@@ -1733,6 +1745,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
       });
     return () => {
       canceled = true;
+      unsubscribe?.();
     };
   }, [secid, trainDate, inTraining]);
 
@@ -1768,7 +1781,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     }
     let canceled = false;
     const timer = window.setInterval(() => {
-      Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, secid)
+      Services.Stock.GetTrendFromDataSource(SHORT_SCORE_SOURCE, secid, { preferCache: true })
         .then((r: any) => {
           const list = (r?.trends || []) as Stock.TrendItem[];
           if (!canceled && list.length) {

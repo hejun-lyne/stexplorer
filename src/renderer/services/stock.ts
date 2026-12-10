@@ -47,7 +47,164 @@ function useTushare(): boolean {
   return getCurrentDataSource() === Enums.FundApiType.Tushare;
 }
 
+// ==================== 当日分时缓存 / 并发控制 ====================
 
+/** 当日分时缓存：交易时段先出缓存，再后台刷新；刷新成功写回缓存并通知订阅者 */
+interface IntradayTrendCacheEntry {
+  day: string;
+  fetchedAt: number;
+  trends: Stock.TrendItem[];
+}
+
+type IntradayTrendCache = Record<string, IntradayTrendCacheEntry>;
+
+const INTRADAY_TREND_CACHE_KEY = 'intraday_trend_cache_v1';
+/** 同时发出的分时请求上限，避免列表模式多只股票同时打接口造成拥塞 */
+const INTRADAY_TREND_CONCURRENCY = 4;
+/** localStorage 最多保留多少只股票的分时，避免占满配额 */
+const INTRADAY_TREND_CACHE_MAX = 80;
+
+let intradayTrendCacheStore: IntradayTrendCache | null = null;
+const intradayTrendListeners = new Map<string, Set<(trends: Stock.TrendItem[]) => void>>();
+const intradayTrendPending = new Map<string, Promise<{ secid: string; trends: Stock.TrendItem[] }>>();
+let intradayTrendActive = 0;
+const intradayTrendQueue: Array<() => void> = [];
+
+function currentTrendDay(): string {
+  return dayjs().format('YYYYMMDD');
+}
+
+function trendCacheKey(secid: string, day: string): string {
+  return `${secid}|${day}`;
+}
+
+function loadIntradayTrendCache(): IntradayTrendCache {
+  if (!intradayTrendCacheStore) {
+    intradayTrendCacheStore = (Utils.GetStorage(INTRADAY_TREND_CACHE_KEY, {}) as IntradayTrendCache) || {};
+  }
+  const today = currentTrendDay();
+  let changed = false;
+  Object.keys(intradayTrendCacheStore).forEach((key) => {
+    if (intradayTrendCacheStore?.[key]?.day !== today) {
+      delete intradayTrendCacheStore?.[key];
+      changed = true;
+    }
+  });
+  if (changed) {
+    persistIntradayTrendCache();
+  }
+  return intradayTrendCacheStore;
+}
+
+function persistIntradayTrendCache() {
+  const storeData = intradayTrendCacheStore;
+  if (!storeData) {
+    return;
+  }
+  try {
+    Utils.SetStorage(INTRADAY_TREND_CACHE_KEY, storeData);
+  } catch {
+    // 缓存只是加速手段，写失败不影响取数
+  }
+}
+
+/** 同步读取已缓存的当日分时（组件首渲染即可用，不必等接口） */
+export function GetCachedIntradayTrend(secid: string): Stock.TrendItem[] {
+  const entry = loadIntradayTrendCache()[secid];
+  return entry?.trends?.length ? entry.trends : [];
+}
+
+/** 订阅某只股票当日分时的更新；刷新成功后由缓存写入方通知 */
+export function SubscribeIntradayTrend(secid: string, callback: (trends: Stock.TrendItem[]) => void): () => void {
+  const key = trendCacheKey(secid, currentTrendDay());
+  let listeners = intradayTrendListeners.get(key);
+  if (!listeners) {
+    listeners = new Set();
+    intradayTrendListeners.set(key, listeners);
+  }
+  listeners.add(callback);
+  return () => {
+    listeners?.delete(callback);
+    if (listeners && !listeners.size) {
+      intradayTrendListeners.delete(key);
+    }
+  };
+}
+
+function notifyIntradayTrend(secid: string, trends: Stock.TrendItem[]) {
+  const listeners = intradayTrendListeners.get(trendCacheKey(secid, currentTrendDay()));
+  if (!listeners) {
+    return;
+  }
+  listeners.forEach((cb) => {
+    try {
+      cb(trends);
+    } catch {
+      // 单个订阅者异常不影响其它面板
+    }
+  });
+}
+
+/** 全局并发上限：超出的请求排队，前面的完成后再放行 */
+function runIntradayTrendLimited<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      intradayTrendActive += 1;
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          intradayTrendActive -= 1;
+          const next = intradayTrendQueue.shift();
+          if (next) {
+            next();
+          }
+        });
+    };
+    if (intradayTrendActive < INTRADAY_TREND_CONCURRENCY) {
+      run();
+    } else {
+      intradayTrendQueue.push(run);
+    }
+  });
+}
+
+/**
+ * 拉取最新当日分时：同一 secid 同时只发一个请求，成功后更新缓存并通知订阅者。
+ *
+ * 返回的是最新结果；调用方若已先渲染缓存，通过 SubscribeIntradayTrend 接收刷新后的数据。
+ */
+export function RefreshIntradayTrend(
+  secid: string,
+  fetcher: () => Promise<{ secid: string; trends: Stock.TrendItem[] }>
+): Promise<{ secid: string; trends: Stock.TrendItem[] }> {
+  const day = currentTrendDay();
+  const key = trendCacheKey(secid, day);
+  const pending = intradayTrendPending.get(key);
+  if (pending) {
+    return pending;
+  }
+  const task = runIntradayTrendLimited(async () => {
+    const result = await fetcher();
+    const trends = (result?.trends || []) as Stock.TrendItem[];
+    if (trends.length) {
+      const cache = loadIntradayTrendCache();
+      cache[secid] = { day, fetchedAt: Date.now(), trends };
+      const entries = Object.entries(cache).sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
+      const trimmed: IntradayTrendCache = {};
+      entries.slice(0, INTRADAY_TREND_CACHE_MAX).forEach(([k, v]) => {
+        trimmed[k] = v;
+      });
+      intradayTrendCacheStore = trimmed;
+      persistIntradayTrendCache();
+      notifyIntradayTrend(secid, trends);
+    }
+    return { secid, trends };
+  }).finally(() => {
+    intradayTrendPending.delete(key);
+  });
+  intradayTrendPending.set(key, task);
+  return task;
+}
 
 const defaultCompany: Stock.Company = {
   gsjs: '',
@@ -4861,7 +5018,8 @@ export async function GetDetailFromDataSource(source: Enums.FundApiType, secid: 
   return GetDetailFromEastmoney(secid);
 }
 
-export async function GetTrendFromDataSource(source: Enums.FundApiType, secid: string) {
+/** 真正发起分时请求的内部实现（不做缓存） */
+async function fetchTrendFromDataSource(source: Enums.FundApiType, secid: string) {
   // 详情页「忽略训练」：该股票取真实最新分时，不做训练日截断
   const ignoreTrain = TrainFilter.IsIgnoreTrain(secid);
   /**
@@ -4901,6 +5059,39 @@ export async function GetTrendFromDataSource(source: Enums.FundApiType, secid: s
   // 默认使用 Akshare
   const r = await AkshareAPI.GetTrendFromAkshare(secid);
   return { ...r, trends: ignoreTrain ? r.trends : TrainFilter.CutTrends(r.trends) };
+}
+
+/**
+ * 分时数据源统一入口。
+ *
+ * `preferCache=true` 时（列表模式等大量股票同时打开的场景）：
+ * 1. 先同步返回已缓存的当日分时，让图表/行情立刻有内容；
+ * 2. 后台以受控并发拉取最新分时，成功写回缓存并通知订阅者刷新界面；
+ * 3. 同一 secid 同时只会有一个在途请求，避免重复拥塞。
+ *
+ * 训练模式、板块和港股不走这份当日分时缓存，保持原有历史/港股口径。
+ */
+export async function GetTrendFromDataSource(
+  source: Enums.FundApiType,
+  secid: string,
+  options?: { preferCache?: boolean }
+) {
+  const canUseCache =
+    !!options?.preferCache &&
+    !TrainFilter.GetTrainToDate() &&
+    !IsBoardSecid(secid) &&
+    (Helpers.Stock.GetStockType(secid) as Enums.StockMarketType) !== Enums.StockMarketType.HK;
+  if (!canUseCache) {
+    return fetchTrendFromDataSource(source, secid);
+  }
+  const cached = GetCachedIntradayTrend(secid);
+  const fetcher = () => fetchTrendFromDataSource(source, secid);
+  if (cached.length) {
+    // 不等待刷新：缓存先上屏，成功后再由 SubscribeIntradayTrend 通知各面板
+    void RefreshIntradayTrend(secid, fetcher).catch(() => {});
+    return { secid, trends: cached };
+  }
+  return RefreshIntradayTrend(secid, fetcher);
 }
 
 export async function FromDataSource(source: Enums.FundApiType, secid: string) {
