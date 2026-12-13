@@ -745,6 +745,8 @@ const STList: React.FC<STListProps> = ({
   const [shortScoreTagFilter, setShortScoreTagFilter] = useState<string[]>([]);
   // 当日分时实时行情（涨幅 / 5分钟涨速），必须在 showList 之前声明，供行合并使用
   const [intradayQuoteByCode, setIntradayQuoteByCode] = useState<Record<string, Helpers.Stock.IntradayQuote>>({});
+  // 批量行情推送（东财 ulist/sse）给出的官方涨幅 / 5分钟涨速：没有分时数据时也能显示实时值
+  const [realtimeQuoteByCode, setRealtimeQuoteByCode] = useState<Record<string, Helpers.Stock.BatchStockQuote>>({});
   /**
    * 股票代码 -> 所属板块（东财 slist，与详情页 BanKuai 同源）
    *
@@ -3588,12 +3590,13 @@ const STList: React.FC<STListProps> = ({
         const rowCode = codeOfListItem(row);
         const score = strengthScores[rowCode] || strengthScores[String(row?.code || '').trim()];
         const quote = quoteByCode.get(rowCode) || (row as any);
-        // 当日分时实时值优先；未收到推送时（训练推进前/推送未连接）才回退到快照
+        // 优先级：批量行情推送（官方 f3/f11，一条连接覆盖整页）→ 当日分时自算 → 板块快照
         const live = intradayQuoteByCode[rowCode];
+        const rt = realtimeQuoteByCode[rowCode];
         return {
           ...row,
-          zdf: live?.zdf ?? quote?.zdf ?? row.zdf ?? null,
-          cm5: live?.cm5 ?? quote?.cm5 ?? row.cm5 ?? null,
+          zdf: rt?.zdf ?? live?.zdf ?? quote?.zdf ?? row.zdf ?? null,
+          cm5: rt?.cm5 ?? live?.cm5 ?? quote?.cm5 ?? row.cm5 ?? null,
           cs: quote?.cs ?? row.cs ?? null,
           strength: score?.scoreRel ?? null,
           strengthAbs: score?.scoreAbs ?? null,
@@ -3690,13 +3693,27 @@ const STList: React.FC<STListProps> = ({
     }
 
     // 名字过滤统一在 visibleShowList 里做（对所有展示模式生效）
-    let list = [...filterStocks];
+    // 股票列表同样合并实时行情：板块快照的涨幅/涨速只在拉成分股时更新一次，盘中会滞后
+    let list: any[] = (filterStocks as any[]).map((s: any) => {
+      const code = codeOfListItem(s);
+      const rt = code ? realtimeQuoteByCode[code] : undefined;
+      if (!rt || (rt.zdf == null && rt.cm5 == null && rt.zx == null && rt.zdd == null)) {
+        return s;
+      }
+      return {
+        ...s,
+        zx: rt.zx ?? s.zx,
+        zdd: rt.zdd ?? s.zdd,
+        zdf: rt.zdf ?? s.zdf,
+        cm5: rt.cm5 ?? s.cm5,
+      };
+    });
     const keys = Object.keys(sortTypes);
     if (keys.length === 1) {
       list = sortItems(list, keys[0], sortTypes[keys[0]]);
     }
     return list;
-  }, [filterStocks, sortTypes, nameFilter, sortItems, displayMode, leaderData, leaderDisplayCount, riskData, riskDisplayCount, signalData, signalDisplayCount, mainInData, mainInDisplayCount, shortScoreData, shortScoreFilterEnabled, shortScoreFilterScore, shortScoreFilterBeforeDays, shortScoreFilterWindowDayList, shortScoreRsiFilterEnabled, shortScoreRsiFilterScore, shortScoreShowNotListed, shortScoreSeries, scoreStale, isFavorited, signalOfShortScoreRow, strengthScores, stocks, intradayQuoteByCode]);
+  }, [filterStocks, sortTypes, nameFilter, sortItems, displayMode, leaderData, leaderDisplayCount, riskData, riskDisplayCount, signalData, signalDisplayCount, mainInData, mainInDisplayCount, shortScoreData, shortScoreFilterEnabled, shortScoreFilterScore, shortScoreFilterBeforeDays, shortScoreFilterWindowDayList, shortScoreRsiFilterEnabled, shortScoreRsiFilterScore, shortScoreShowNotListed, shortScoreSeries, scoreStale, isFavorited, signalOfShortScoreRow, strengthScores, stocks, intradayQuoteByCode, realtimeQuoteByCode]);
 
   /**
    * 实际渲染的列表：按「排除科创板+北交所」「市值区间」和「名字过滤」过滤（对所有展示模式生效）
@@ -4299,7 +4316,62 @@ const STList: React.FC<STListProps> = ({
   // 换训练日 / 切换模式时清掉上一日的实时行情，避免串台
   useEffect(() => {
     setIntradayQuoteByCode({});
+    setRealtimeQuoteByCode({});
   }, [ontrain, trainDate]);
+
+  /** 是否处于交易时段（每分钟本地刷新一次，收盘断开行情推送、开盘自动重连） */
+  const [quotePushSessionOn, setQuotePushSessionOn] = useState(() => Utils.JudgeWorkDayTime(new Date().getTime()));
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setQuotePushSessionOn(Utils.JudgeWorkDayTime(new Date().getTime()));
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  /**
+   * 批量行情推送（东财 ulist/sse）：一条连接给出整页股票的官方涨幅（f3）与 5 分钟涨跌幅（f11）
+   *
+   * 分时推送是每只一条连接、还要等分时数据到达，列表首次进入 / 翻页时可能长时间没有值；
+   * 这里不依赖任何分时数据，交易时段内始终有实时涨幅与涨速可显示。
+   */
+  const realtimeQuoteSecidsKey = React.useMemo(() => {
+    if (ontrain || (displayMode !== 'shortScore' && displayMode !== 'stocks')) {
+      return '';
+    }
+    return (displayList as any[])
+      .slice((currentPage - 1) * pageSize, currentPage * pageSize)
+      .map((row) => codeOfListItem(row))
+      .filter(Boolean)
+      .map((code) => codeToTrendSecid(code))
+      .join(',');
+  }, [ontrain, displayMode, displayList, currentPage, pageSize]);
+
+  useEffect(() => {
+    if (!realtimeQuoteSecidsKey || !quotePushSessionOn) {
+      return () => {};
+    }
+    const secids = realtimeQuoteSecidsKey.split(',').filter(Boolean);
+    if (!secids.length) {
+      return () => {};
+    }
+    const push = Helpers.Stock.BatchStockQuotePush(secids, (quotes) => {
+      setRealtimeQuoteByCode((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        Object.keys(quotes).forEach((code) => {
+          const old = prev[code];
+          const q = quotes[code];
+          if (old && old.zdf === q.zdf && old.cm5 === q.cm5) {
+            return;
+          }
+          next[code] = q;
+          changed = true;
+        });
+        return changed ? next : prev;
+      });
+    });
+    return () => push.close();
+  }, [realtimeQuoteSecidsKey, quotePushSessionOn]);
 
   /** 当前页股票代码串：代码不变时不重连 SSE（行情更新只改显示值） */
   const realtimeTrendCodesKey = React.useMemo(() => {

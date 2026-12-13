@@ -66,7 +66,9 @@ export class EastmoneyStockDetailsPush {
   es: EventSource;
 
   constructor(options: { secids: string[]; success: (data: any) => void; error: (message: string) => void }) {
-    const fields = 'f12,f13,f19,f14,f139,f148,f2,f4,f1,f125,f18,f3,f152,f5,f30,f31,f32,f6,f8,f7,f10,f22,f9,f112,f100';
+    // f11：5 分钟涨跌幅（与 f3 同为放大 100 的整数），列表的「5分钟涨速」直接用它，
+    // 不需要再为每只股票单独拉一条分时连接
+    const fields = 'f12,f13,f19,f14,f139,f148,f2,f4,f1,f125,f18,f3,f152,f5,f30,f31,f32,f6,f8,f7,f10,f11,f22,f9,f112,f100';
     const url =
       RandomEastmoneyUrl() +
       'api/qt/ulist/sse?invt=3&pi=0&po=1&pz=' +

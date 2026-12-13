@@ -240,13 +240,49 @@ export interface IntradayQuote {
 }
 
 /**
+ * 分时时间 → 交易分钟序号
+ *
+ * 09:30 = 0、11:30 = 120、13:00 = 121、15:00 = 241；午休（11:30~13:00）折叠到 120、
+ * 盘后固定价格交易（15:00 之后，深市 15:05~15:30 会出现在腾讯分钟数据里）折叠到 241，
+ * 保证「5 分钟前」永远按交易分钟计算，不会被午休空档或盘后分钟带偏。
+ */
+function trendMinuteIndex(datetime?: string): number {
+  const s = String(datetime || '');
+  const hh = Number(s.length >= 16 ? s.substring(11, 13) : s.substring(0, 2));
+  const mm = Number(s.length >= 16 ? s.substring(14, 16) : s.substring(3, 5));
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) {
+    return -1;
+  }
+  const t = hh * 60 + mm;
+  const amOpen = 9 * 60 + 30;
+  const amClose = 11 * 60 + 30;
+  const pmOpen = 13 * 60;
+  const pmClose = 15 * 60;
+  const morningMinutes = amClose - amOpen; // 120
+  if (t < amOpen) {
+    return -1;
+  }
+  if (t <= amClose) {
+    return t - amOpen;
+  }
+  if (t < pmOpen) {
+    return morningMinutes;
+  }
+  if (t <= pmClose) {
+    return morningMinutes + 1 + (t - pmOpen);
+  }
+  return morningMinutes + 1 + (pmClose - pmOpen);
+}
+
+/**
  * 由当日分时计算涨幅 / 5分钟涨速
  *
  * - 昨收优先用调用方传入的真实昨收（东财 trends2 返回的 `preClose`）：
  *   分时首根的 `last` 是「当日首分钟的价格」（东财 f52 = 该分钟开盘价），
  *   拿它当昨收等于算「相对开盘价」的涨幅，跌停股会显示成 -7.9% 这类错值；
  *   只有拿不到昨收时才回退到首根 `last`（训练分时的首根 last 同样是首分钟价格）；
- * - 5分钟涨速用倒数第 6 根分时点作基准，分时按分钟连续，午休跨段也按交易分钟相邻处理；
+ * - 5分钟涨速按「最后一根分时的交易分钟序号 - 5」定位基准点，不再用固定下标回退：
+ *   缺分钟（停牌）、午休、盘后分钟都不会让基准点错位；
  * - 返回 null 表示分时不足或数据无效，列表应显示 `--`。
  */
 export function CalcIntradayQuote(
@@ -265,7 +301,22 @@ export function CalcIntradayQuote(
   const embeddedPreClose = Number(list[0].preClose);
   const preClose =
     passedPreClose > 0 ? passedPreClose : embeddedPreClose > 0 ? embeddedPreClose : Number(list[0].last) || 0;
-  const prev5 = list[Math.max(0, list.length - 1 - 5)];
+  // 5 分钟前：按交易分钟序号定位（取「<= 目标序号」的最后一根，缺分钟时自动往前找）
+  const lastIdx = trendMinuteIndex(last.datetime);
+  const targetIdx = lastIdx - 5;
+  let prev5: Stock.TrendItem | undefined;
+  if (targetIdx >= 0) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const idx = trendMinuteIndex(list[i].datetime);
+      if (idx >= 0 && idx <= targetIdx) {
+        prev5 = list[i];
+        break;
+      }
+    }
+  } else {
+    // 开盘不足 5 分钟：基准退化为当日第一根（与东财涨速在开盘初期的口径一致）
+    prev5 = list[0];
+  }
   return {
     current: current || null,
     preClose: preClose || null,
@@ -275,6 +326,60 @@ export function CalcIntradayQuote(
         ? Number((((current - Number(prev5.current)) / Number(prev5.current)) * 100).toFixed(2))
         : null,
   };
+}
+
+/** 批量实时行情：涨幅 / 5分钟涨速 / 最新价 / 涨跌额（一条连接覆盖整页股票） */
+export interface BatchStockQuote {
+  zdf: number | null;
+  cm5: number | null;
+  /** 最新价：板块快照只在拉成分股时更新，这里同步刷新，避免「涨幅变了现价没变」 */
+  zx: number | null;
+  /** 涨跌额 */
+  zdd: number | null;
+}
+
+/**
+ * 批量实时行情推送（东财 ulist/sse）
+ *
+ * 与分时推送互补：`trends2/sse` 是每只股票一条连接、而且要等分时数据到达才有值，
+ * 列表首次进入 / 翻页时涨幅和 5 分钟涨速可能长时间空着。这里一条连接就能拿到
+ * 整页股票的官方涨跌幅（f3）与 5 分钟涨跌幅（f11），没有分时也能直接显示。
+ *
+ * 注意：接口未带 fltt，返回值是放大 100 的整数，需要除以 100。
+ */
+export function BatchStockQuotePush(secids: string[], callback: (quotes: Record<string, BatchStockQuote>) => void) {
+  return new EastmoneyStockDetailsPush({
+    secids,
+    success: (data: { diff?: Record<string, any> }) => {
+      const diff = data?.diff || {};
+      const quotes: Record<string, BatchStockQuote> = {};
+      Object.values(diff).forEach((d: any) => {
+        const code = String(d?.f12 || '').trim();
+        if (!code) {
+          return;
+        }
+        const zdf = Number(d?.f3);
+        const zx = Number(d?.f2);
+        const zdd = Number(d?.f4);
+        // f11 = 5 分钟涨跌幅；个别标的（停牌/新股）不返回时退化用 f22（涨速）
+        const cm5Raw = Number(d?.f11);
+        const csRaw = Number(d?.f22);
+        const cm5 = Number.isFinite(cm5Raw) ? cm5Raw : csRaw;
+        quotes[code] = {
+          zdf: Number.isFinite(zdf) ? Number((zdf / 100).toFixed(2)) : null,
+          cm5: Number.isFinite(cm5) ? Number((cm5 / 100).toFixed(2)) : null,
+          zx: Number.isFinite(zx) && zx > 0 ? Number((zx / 100).toFixed(2)) : null,
+          zdd: Number.isFinite(zdd) ? Number((zdd / 100).toFixed(2)) : null,
+        };
+      });
+      if (Object.keys(quotes).length) {
+        callback(quotes);
+      }
+    },
+    error: () => {
+      // 推送失败不影响列表：涨幅/涨速回退到板块快照与分时自算值
+    },
+  });
 }
 
 export function SingleStockTrendPush(
