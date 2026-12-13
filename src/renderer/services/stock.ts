@@ -434,6 +434,9 @@ export async function GetTrendFromEastmoney(secid: string, zs?: number, preferTe
       },
       responseType: 'json',
     });
+    // 昨收取接口顶层 preClose：trends 首根的 last 是当日首分钟价格（f52 开盘价），不是昨收
+    const rawPreClose = Number(data.preClose) || Number(data.prePrice) || 0;
+    const preClose = rawPreClose > 0 ? rawPreClose : undefined;
     const trends = data.trends
       .map((item) => {
         const [datetime, last, current, zg, zd, vol, money, average] = item.split(',');
@@ -444,6 +447,7 @@ export async function GetTrendFromEastmoney(secid: string, zs?: number, preferTe
           vol: Number(vol),
           average: Number(average),
           up: Number(current) < Number(last) ? -1 : 1,
+          preClose,
         };
       })
       .filter((t) => t.current > 0);

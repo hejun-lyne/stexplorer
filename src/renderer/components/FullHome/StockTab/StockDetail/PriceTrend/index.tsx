@@ -2380,7 +2380,9 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
             }
           } else if (trainClock < TrainFilter.TRAIN_CLOCK_CLOSE && isTrainDayBar) {
             if (cut.length) {
-              const zsValue = ks.length > 1 ? ks[ks.length - 2].sp : cut[0].last || cut[0].current || 0;
+              // 昨收优先接口的 preClose；分时首根 last 只是当日首分钟价格，仅作最后兜底
+              const zsValue =
+                ks.length > 1 ? ks[ks.length - 2].sp : cut[0].preClose || cut[0].last || cut[0].current || 0;
               const dailyK = buildDailyKFromTrends(cut, secid, zsValue, trainDayStr);
               if (dailyK) {
                 ks = [...ks.slice(0, -1), dailyK];
@@ -2413,7 +2415,8 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
               // K线中不包含今日数据
               if (latestTrends.length > 0) {
                 // 已有分时数据，直接从分时合成
-                const zsValue = lastK?.sp || latestTrends[0].last || 0;
+                // 昨收优先日K收盘，其次接口 preClose，首根 last 只作最后兜底
+                const zsValue = lastK?.sp || latestTrends[0].preClose || latestTrends[0].last || 0;
                 const dailyK = buildDailyKFromTrends(latestTrends, secid, zsValue);
                 if (dailyK) {
                   ks = [...ks, dailyK];

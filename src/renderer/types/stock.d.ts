@@ -82,6 +82,7 @@ declare namespace Stock {
     average: number; // 均价
     up: number; // 是否主买
     holdPosition: number; // 来自期货，持仓量
+    preClose?: number; // 昨收（东财 trends2 的 preClose；首根 last 只是当日首分钟价格，不能当昨收）
   }
   export interface FlowTrendItem {
     main: number; /// 主力 = 大单+超大单

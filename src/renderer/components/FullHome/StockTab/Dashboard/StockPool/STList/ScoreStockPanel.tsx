@@ -1926,17 +1926,19 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     [overlayIndex, indexTrends]
   );
 
-  /** 分时昨收：训练模式取历史分时首根的 last（该交易日 pre_close，后端已换算成与日K一致的前复权口径） */
+  /**
+   * 分时昨收
+   *
+   * 分时首根的 `last` 是「当日首分钟的价格」（东财 f52 = 该分钟开盘价、腾讯首根 last = 现价），
+   * 拿它当昨收会把涨幅算成相对开盘价，所以只在完全拿不到昨收时才用它：
+   * 日K推算（与日K同口径，最可靠）→ 分时自带的 preClose → 首根 last。
+   */
   const trendZs = useMemo(() => {
     if (!trends.length) {
       return 0;
     }
     const first = trends[0];
-    const firstLast = Number(first.last) || 0;
-    if (inTraining && firstLast > 0) {
-      return firstLast;
-    }
-    // 实时分时的首根 last 就是现价（接口不给昨收），退化用日K推算：最后一根若是分时当天，取它前一根收盘
+    // 1) 日K推算：最后一根若是分时当天，取它前一根收盘
     if (klines.length) {
       const lastK = klines[klines.length - 1];
       const isSameDay = dateKey(lastK.date) === trendDayKey;
@@ -1947,8 +1949,15 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
         return Number(lastK.sp) || 0;
       }
     }
+    // 2) 接口给的昨收（东财 trends2 的 preClose）
+    const embeddedPreClose = Number(first.preClose) || 0;
+    if (embeddedPreClose > 0) {
+      return embeddedPreClose;
+    }
+    // 3) 首根 last 兜底（腾讯分钟链路首根 last 就是现价，等于没有昨收）
+    const firstLast = Number(first.last) || 0;
     return firstLast && firstLast !== Number(first.current) ? firstLast : 0;
-  }, [trends, klines, inTraining, trendDayKey]);
+  }, [trends, klines, trendDayKey]);
 
   /** 列表模式信息行的现价 / 涨跌幅：与交易区、分时图同一份价格口径 */
   const listQuote = useMemo(() => {
@@ -2063,7 +2072,7 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
   const chartDayKey = isPrevTrendView ? prevTrendDay : trendDayKey;
   /** 前一天已收盘，全部分钟都可见；当日仍按训练时钟截断 */
   const chartVisibleCount = isPrevTrendView ? chartTrends.length : visibleCount;
-  /** 分时图的涨跌基准：前一天分时用其首根 last（pre_close），退化用日K推 */
+  /** 分时图的涨跌基准：前一天分时优先用「该日之前最后一根日K收盘」，退化接口 preClose / 首根 last */
   const chartZs = useMemo(() => {
     if (!chartTrends.length) {
       return 0;
@@ -2071,12 +2080,16 @@ const ScoreStockDetail: React.FC<ScoreStockDetailProps> = ({
     if (!isPrevTrendView) {
       return trendZs;
     }
-    const firstLast = Number(chartTrends[0].last) || 0;
-    if (firstLast > 0) {
-      return firstLast;
-    }
     const before = klines.filter((k) => dateKey(k?.date) < chartDayKey);
-    return Number(before[before.length - 1]?.sp) || 0;
+    const prevDayClose = Number(before[before.length - 1]?.sp) || 0;
+    if (prevDayClose > 0) {
+      return prevDayClose;
+    }
+    const embeddedPreClose = Number(chartTrends[0].preClose) || 0;
+    if (embeddedPreClose > 0) {
+      return embeddedPreClose;
+    }
+    return Number(chartTrends[0].last) || 0;
   }, [chartTrends, isPrevTrendView, trendZs, klines, chartDayKey]);
   /** 分时图上的「昨日开盘/最低」参考线，按分时所属日往前取一根日K */
   const chartPrevBar = useMemo(() => {

@@ -232,6 +232,15 @@ const TAG_FILTER_NONE = '__no_custom_tag__';
 /** 6 位代码 → 东财 secid（分时推送 / 缓存 key 通用） */
 const codeToTrendSecid = (code: string): string => `${code.startsWith('6') ? '1' : '0'}.${code}`;
 
+/** K线日期归一化为 YYYY-MM-DD（兼容 20261211 / 2026-12-11 / 2026/12/11） */
+const normalizeKlineDay = (v: any): string => {
+  const s = String(v || '').trim();
+  if (/^\d{8}$/.test(s)) {
+    return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  }
+  return s.slice(0, 10).replace(/\//g, '-');
+};
+
 /** 虚拟板块（强势股池）：直接取池子，不做板块成分股请求 */
 const isStrongPoolSecid = (secid: string): boolean => secid === STRONG_POOL_SECID;
 
@@ -4312,8 +4321,9 @@ const STList: React.FC<STListProps> = ({
       .split(',')
       .filter(Boolean)
       .map((code) =>
-        Helpers.Stock.SingleStockTrendPush(codeToTrendSecid(code), (trends) => {
-          const quote = Helpers.Stock.CalcIntradayQuote(trends);
+        Helpers.Stock.SingleStockTrendPush(codeToTrendSecid(code), (trends, meta) => {
+          // 涨幅基准是昨收（接口的 preClose），不是首根分时的价格
+          const quote = Helpers.Stock.CalcIntradayQuote(trends, meta?.preClose);
           setIntradayQuoteByCode((prev) => {
             const old = prev[code];
             if (old && old.zdf === quote.zdf && old.cm5 === quote.cm5) {
@@ -4367,8 +4377,18 @@ const STList: React.FC<STListProps> = ({
             return;
           }
           // 训练推进同样用「当前时刻为止」的分时算涨幅 / 涨速，不能把收盘数据提前带到盘中
+          const trendSecid = codeToTrendSecid(row.code);
+          // 昨收取「训练日之前最后一根日K」的收盘：分时首根只是当日首分钟价格，
+          // 拿它当昨收会把涨幅算成相对开盘价（跌停股会显示成 -7.9% 之类的错值）
+          const trainDayKey = normalizeKlineDay(trainDate);
+          const prevBar = trainDayKey
+            ? (intradayKlinesRef.current[trendSecid] || [])
+                .filter((k) => normalizeKlineDay(k?.date) < trainDayKey)
+                .pop()
+            : undefined;
           const quote = Helpers.Stock.CalcIntradayQuote(
-            TrainFilter.CutTrendsByClock(intradayTrendsRef.current[codeToTrendSecid(row.code)] || [], trainTime || '')
+            TrainFilter.CutTrendsByClock(intradayTrendsRef.current[trendSecid] || [], trainTime || ''),
+            Number(prevBar?.sp) || null
           );
           // 只覆盖「只依赖K线/分时」的展示字段，综合分/等级等整轮评分结果保持不动
           setShortScoreData((prev) =>

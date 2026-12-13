@@ -797,6 +797,7 @@ function mapTrendItems(list: any[]): Stock.TrendItem[] {
       average: item.average || 0,
       up: item.up !== undefined ? item.up : (item.current >= item.last ? 1 : -1),
       holdPosition: item.holdPosition || 0,
+      preClose: item.preClose,
     }))
     .filter((t: any) => t.current > 0);
 }

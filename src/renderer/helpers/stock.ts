@@ -242,11 +242,17 @@ export interface IntradayQuote {
 /**
  * 由当日分时计算涨幅 / 5分钟涨速
  *
- * - 昨收取第一根分时的 `last`（东财 trends2 首根 last 即昨收），不依赖日K；
+ * - 昨收优先用调用方传入的真实昨收（东财 trends2 返回的 `preClose`）：
+ *   分时首根的 `last` 是「当日首分钟的价格」（东财 f52 = 该分钟开盘价），
+ *   拿它当昨收等于算「相对开盘价」的涨幅，跌停股会显示成 -7.9% 这类错值；
+ *   只有拿不到昨收时才回退到首根 `last`（训练分时的首根 last 同样是首分钟价格）；
  * - 5分钟涨速用倒数第 6 根分时点作基准，分时按分钟连续，午休跨段也按交易分钟相邻处理；
  * - 返回 null 表示分时不足或数据无效，列表应显示 `--`。
  */
-export function CalcIntradayQuote(trends?: Stock.TrendItem[] | null): IntradayQuote {
+export function CalcIntradayQuote(
+  trends?: Stock.TrendItem[] | null,
+  preCloseOfDay?: number | null
+): IntradayQuote {
   const empty: IntradayQuote = { current: null, preClose: null, zdf: null, cm5: null };
   const list = (trends || []).filter((t) => Number(t?.current) > 0);
   if (!list.length) {
@@ -254,7 +260,11 @@ export function CalcIntradayQuote(trends?: Stock.TrendItem[] | null): IntradayQu
   }
   const last = list[list.length - 1];
   const current = Number(last.current) || 0;
-  const preClose = Number(list[0].last) || 0;
+  const passedPreClose = Number(preCloseOfDay);
+  // 回退顺序：显式传入 → 分时自带的 preClose → 首根 last（仅在完全拿不到昨收时使用）
+  const embeddedPreClose = Number(list[0].preClose);
+  const preClose =
+    passedPreClose > 0 ? passedPreClose : embeddedPreClose > 0 ? embeddedPreClose : Number(list[0].last) || 0;
   const prev5 = list[Math.max(0, list.length - 1 - 5)];
   return {
     current: current || null,
@@ -267,7 +277,10 @@ export function CalcIntradayQuote(trends?: Stock.TrendItem[] | null): IntradayQu
   };
 }
 
-export function SingleStockTrendPush(secid: string, callback: (trends: Stock.TrendItem[]) => void) {
+export function SingleStockTrendPush(
+  secid: string,
+  callback: (trends: Stock.TrendItem[], meta?: { preClose: number | null }) => void
+) {
   return new EastmoneySingleTrendsPush({
     secid,
     success: (data: {
@@ -286,6 +299,9 @@ export function SingleStockTrendPush(secid: string, callback: (trends: Stock.Tre
       prePrice: 33.66;
       trends: ['2022-01-13 09:30,33.70,33.70,33.70,33.70,4898,16505586.00,33.700'];
     }) => {
+      // 昨收由接口给出（trends 首根只是当日首分钟价格，不能当昨收用）
+      const rawPreClose = Number(data.preClose) || Number(data.prePrice) || 0;
+      const preClose = rawPreClose > 0 ? rawPreClose : undefined;
       const trends = data.trends
         .map((item) => {
           const [datetime, last, current, zg, zd, vol, money, average] = item.split(',');
@@ -296,10 +312,12 @@ export function SingleStockTrendPush(secid: string, callback: (trends: Stock.Tre
             vol: Number(vol),
             average: Number(average),
             up: Number(current) < Number(last) ? -1 : 1,
+            holdPosition: 0,
+            preClose,
           };
         })
         .filter((t) => t.current > 0);
-      callback(trends);
+      callback(trends, { preClose: preClose ?? null });
     },
     error: (message) => {
       console.error('SingleStockTrendPush error', message);
