@@ -19,6 +19,25 @@ import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
 
 /**
+ * 构造 Python 子进程的环境变量。
+ *
+ * 必须剥离 PYTHONUSERBASE / PYTHONPATH / PYTHONHOME：这些变量若被外部进程
+ * （如从带特定环境的终端 / 工具启动应用时）注入，会把 Python 的依赖搜索路径
+ * 指到别处，导致系统 Python 找不到装在默认用户目录（~/Library/Python/3.x）里的
+ * tushare 等库，报「请先安装 tushare」并使所有行情接口失败（涨幅数据全空）。
+ * 剥离后子进程始终用解释器自身的默认 site-packages / 用户目录，行为与双击启动一致。
+ */
+export function buildPythonEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+  delete env.PYTHONUSERBASE;
+  delete env.PYTHONPATH;
+  delete env.PYTHONHOME;
+  // 避免外部注入的虚拟环境干扰系统解释器
+  delete env.VIRTUAL_ENV;
+  return env;
+}
+
+/**
  * 走常驻进程的脚本；其余脚本（如 hello.py）仍回退到「每次 spawn」。
  * stock_db.py 承载主进程 KV 缓存（CacheAPI）的读写，属于高频调用，同样常驻。
  */
@@ -169,7 +188,7 @@ class PythonService {
     }
     const proc = spawn(this.pythonPath, ['-u', serviceScript, fileName], {
       cwd: scriptDir,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      env: buildPythonEnv(),
     }) as ChildProcessWithoutNullStreams;
 
     const child: PyChild = {

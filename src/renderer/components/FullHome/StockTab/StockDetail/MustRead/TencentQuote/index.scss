@@ -1,0 +1,63 @@
+.container {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--background-color);
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 6px;
+    border-bottom: 1px solid var(--main-border-color);
+    flex: 0 0 28px;
+
+    .hint {
+      font-size: 12px;
+      color: var(--secondary-text-color);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  // iframe 视口恒等于元素尺寸（无 webview guest 同步 bug），宽高由内联 100% 给出。
+  iframe {
+    display: block;
+
+    &::-webkit-scrollbar {
+      width: 10px;
+    }
+
+    &::-webkit-scrollbar-corner {
+      background: rgba(0, 0, 0, 0);
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background-color: var(--scrollbar-thumb-color);
+      border: 1px solid var(--scrollbar-border-color);
+      background-clip: content-box;
+    }
+
+    &::-webkit-scrollbar-track {
+      background-color: var(--background-color);
+    }
+  }
+
+  .mask {
+    position: absolute;
+    top: 28px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    z-index: 2;
+    background: var(--background-color);
+  }
+}

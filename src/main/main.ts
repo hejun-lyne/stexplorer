@@ -33,7 +33,7 @@ import { PromiseWorker } from './promiseWorker';
 import * as localFileStorage from './localFileStorage';
 import * as cacheStore from './cacheStore';
 import * as userStore from './userStore';
-import { pythonService, PERSISTENT_SCRIPTS, resolvePythonScriptDir } from './pythonServer';
+import { pythonService, PERSISTENT_SCRIPTS, resolvePythonScriptDir, buildPythonEnv } from './pythonServer';
 import os from 'os';
 
 let willQuitApp = false;
@@ -318,7 +318,7 @@ function runPythonScriptOnce(fileName: string, params: string[]): Promise<string
 
     const child = spawn(pythonPath, ['-u', scriptFullPath, ...params], {
       cwd: scriptPath,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      env: buildPythonEnv(),
     });
 
     // 管道数据按任意字节边界分块：逐块 toString() 会把跨块的多字节 UTF-8

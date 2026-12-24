@@ -29,6 +29,7 @@ import TrackingNote from './MustRead/TrackingNote';
 import Similarity from './MustRead/Similarity';
 import PeriodMark from './MustRead/PeriodMark';
 import Guba from './MustRead/GuBa';
+import TencentQuote from './MustRead/TencentQuote';
 import KimiAnalysis from './KimiAnalysis';
 import Holdings from './Holdings';
 import * as Utils from '@/utils';
@@ -286,6 +287,9 @@ const StockDetail: React.FC<StockDetailProps> = ({ secid, active, name, firstQSA
                   </Tabs.TabPane>
                   <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>交易数据</span>} key={'coretrade'}>
                     <CoreTrade code={nDetails.code} klines={klines || undefined} />
+                  </Tabs.TabPane>
+                  <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>腾讯财经</span>} key={'tencent'}>
+                    <TencentQuote secid={secid} active={active} openUrl={onOpenUrl} />
                   </Tabs.TabPane>
                   <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>股吧评论</span>} key={'guba'}>
                     <Guba secid={secid} active={active} openUrl={onOpenUrl} />

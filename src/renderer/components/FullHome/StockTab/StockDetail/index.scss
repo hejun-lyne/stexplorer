@@ -18,6 +18,18 @@
       height: 100%;
       margin: 0;
       background-color: var(--nav-background-color);
+
+      // antd Tabs 默认结构里 .ant-tabs-content / .ant-tabs-tabpane 高度是 auto：
+      // 所有子页签组件的 height:100% 都断在这层（常规滚动组件无感，
+      // 但「东财WAP」webview 这类必须显式尺寸的内容会被压成默认 300×150）。
+      // .ant-tabs 本身是 flex column，content-holder 已占满剩余高度，
+      // 这里把最后两层补成 100%，打通高度链。
+      :global {
+        .ant-tabs-content,
+        .ant-tabs-tabpane {
+          height: 100%;
+        }
+      }
     }
   }
 }
