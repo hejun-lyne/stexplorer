@@ -21,7 +21,28 @@ export interface TradeRecordProps {
 
 const TradeRecord: React.FC<TradeRecordProps> = React.memo(({ active, showSeats, stock }) => {
   const stocks = useSelector((store: StoreState) => store.stock.stocksMapping[stock.secid]);
+  const { ontrain } = useSelector((store: StoreState) => store.setting.systemSetting);
   const [detail, setDetail] = useState(stock || stocks?.detail || {});
+  // 腾讯五档盘口：Tushare 数据源不提供买卖档（全0），用腾讯行情接口补齐（与WAP页同源）。
+  // 训练模式下不拉实时盘口，避免未来数据。
+  const [book, setBook] = useState<Record<string, any>>({});
+  useEffect(() => {
+    if (ontrain || !active || !stock.secid) {
+      return undefined;
+    }
+    let stopped = false;
+    const load = async () => {
+      const b = await Services.Tencent.GetTencentOrderBook(stock.secid);
+      if (!stopped && b) setBook(b);
+    };
+    load();
+    const t = window.setInterval(load, 5000);
+    return () => {
+      stopped = true;
+      window.clearInterval(t);
+    };
+  }, [stock.secid, ontrain, active]);
+  const view = { ...detail, ...book } as Stock.DetailItem;
   const [noMore, setNoMore] = useState(false);
   const [trades, setTrades] = useState<Stock.TradeItem[]>([]);
   const dispatch = useDispatch();
@@ -102,64 +123,64 @@ const TradeRecord: React.FC<TradeRecordProps> = React.memo(({ active, showSeats,
       runGetStockTradesFromEastmoney(detail.secid, trades.length + 30);
     }
   };
-  const seatsClassNames = (p: number) => classnames(styles.seats, Utils.GetValueColor(p - detail.zs).textClass);
+  const seatsClassNames = (p: number) => classnames(styles.seats, Utils.GetValueColor(p - view.zs).textClass);
   return (
     <div className={styles.container}>
       {showSeats && (
         <>
           <div className={styles.sells}>
-            <div className={seatsClassNames(detail.s5p)}>
+            <div className={seatsClassNames(view.s5p)}>
               <span className={styles.a}>卖5</span>
-              <span className={styles.b}>{typeof detail.s5p == 'number' ? detail.s5p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.s5}</span>
+              <span className={styles.b}>{typeof view.s5p == 'number' ? view.s5p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.s5}</span>
             </div>
-            <div className={seatsClassNames(detail.s4p)}>
+            <div className={seatsClassNames(view.s4p)}>
               <span className={styles.a}>卖4</span>
-              <span className={styles.b}>{typeof detail.s4p == 'number' ? detail.s4p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.s4}</span>
+              <span className={styles.b}>{typeof view.s4p == 'number' ? view.s4p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.s4}</span>
             </div>
-            <div className={seatsClassNames(detail.s3p)}>
+            <div className={seatsClassNames(view.s3p)}>
               <span className={styles.a}>卖3</span>
-              <span className={styles.b}>{typeof detail.s3p == 'number' ? detail.s3p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.s3}</span>
+              <span className={styles.b}>{typeof view.s3p == 'number' ? view.s3p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.s3}</span>
             </div>
-            <div className={seatsClassNames(detail.s2p)}>
+            <div className={seatsClassNames(view.s2p)}>
               <span className={styles.a}>卖2</span>
-              <span className={styles.b}>{typeof detail.s2p == 'number' ? detail.s2p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.s2}</span>
+              <span className={styles.b}>{typeof view.s2p == 'number' ? view.s2p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.s2}</span>
             </div>
-            <div className={seatsClassNames(detail.s1p)}>
+            <div className={seatsClassNames(view.s1p)}>
               <span className={styles.a}>卖1</span>
-              <span className={styles.b}>{typeof detail.s1p == 'number' ? detail.s1p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.s1}</span>
+              <span className={styles.b}>{typeof view.s1p == 'number' ? view.s1p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.s1}</span>
             </div>
           </div>
           <div className={styles.seperator}></div>
           <div className={styles.buys}>
-            <div className={seatsClassNames(detail.b1p)}>
+            <div className={seatsClassNames(view.b1p)}>
               <span className={styles.a}>买1</span>
-              <span className={styles.b}>{typeof detail.b1p == 'number' ? detail.b1p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.b1}</span>
+              <span className={styles.b}>{typeof view.b1p == 'number' ? view.b1p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.b1}</span>
             </div>
-            <div className={seatsClassNames(detail.b2p)}>
+            <div className={seatsClassNames(view.b2p)}>
               <span className={styles.a}>买2</span>
-              <span className={styles.b}>{typeof detail.b2p == 'number' ? detail.b2p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.b2}</span>
+              <span className={styles.b}>{typeof view.b2p == 'number' ? view.b2p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.b2}</span>
             </div>
-            <div className={seatsClassNames(detail.b3p)}>
+            <div className={seatsClassNames(view.b3p)}>
               <span className={styles.a}>买3</span>
-              <span className={styles.b}>{typeof detail.b3p == 'number' ? detail.b3p.toFixed(2) : ''}</span>
-              <span className={styles.c}>{detail.b3}</span>
+              <span className={styles.b}>{typeof view.b3p == 'number' ? view.b3p.toFixed(2) : ''}</span>
+              <span className={styles.c}>{view.b3}</span>
             </div>
-            <div className={seatsClassNames(detail.b4p)}>
+            <div className={seatsClassNames(view.b4p)}>
               <span className={styles.a}>买4</span>
-              <span className={styles.b}>{typeof detail.b4p == 'number' ? detail.b4p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.b4}</span>
+              <span className={styles.b}>{typeof view.b4p == 'number' ? view.b4p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.b4}</span>
             </div>
-            <div className={seatsClassNames(detail.b5p)}>
+            <div className={seatsClassNames(view.b5p)}>
               <span className={styles.a}>买5</span>
-              <span className={styles.b}>{typeof detail.b5p == 'number' ? detail.b5p.toFixed(2) : '--'}</span>
-              <span className={styles.c}>{detail.b5}</span>
+              <span className={styles.b}>{typeof view.b5p == 'number' ? view.b5p.toFixed(2) : '--'}</span>
+              <span className={styles.c}>{view.b5}</span>
             </div>
           </div>
           <div className={styles.seperator}></div>

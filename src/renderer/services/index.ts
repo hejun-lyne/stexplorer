@@ -4,5 +4,6 @@ export * as GitHub from './github';
 export * as Baidu from './baidu';
 export * as KimiAnalysis from './kimiAnalysis';
 export * as Tushare from './tushare';
+export * as Tencent from './tencent';
 export * as Akshare from './akshare';
 export * as UserData from './userData';
