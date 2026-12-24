@@ -23,6 +23,7 @@ import log from 'electron-log';
 import * as fs from 'fs';
 import path from 'path';
 import { exec, spawn } from 'child_process';
+import { StringDecoder } from 'string_decoder';
 import { Worker } from 'worker_threads';
 import { resolve } from 'path';
 // PythonShell 已替换为 child_process.spawn，避免 mode:'text' 的 eval 行为
@@ -320,35 +321,40 @@ function runPythonScriptOnce(fileName: string, params: string[]): Promise<string
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     });
 
-    const stdoutLines: string[] = [];
-    const stderrLines: string[] = [];
+    // 管道数据按任意字节边界分块：逐块 toString() 会把跨块的多字节 UTF-8
+    // 字符（如中文）拆成 U+FFFD 乱码，这里用 StringDecoder 缓存不完整字节序列，
+    // 待数据到齐后再完整解码（与 pythonServer.ts 的修复保持一致）。
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let stdoutText = '';
+    let stderrText = '';
 
     child.stdout.on('data', (data: Buffer) => {
-      stdoutLines.push(data.toString());
+      stdoutText += stdoutDecoder.write(data);
     });
 
     child.stderr.on('data', (data: Buffer) => {
-      stderrLines.push(data.toString());
+      stderrText += stderrDecoder.write(data);
     });
 
     child.on('close', (code: number | null) => {
+      // 进程结束时冲刷 decoder 中残留的字节，避免尾部数据丢失
+      stdoutText += stdoutDecoder.end();
+      stderrText += stderrDecoder.end();
       if (code !== 0) {
-        const stderr = stderrLines.join('');
-        const stdout = stdoutLines.join('');
         console.error('Python script error: exit code', code);
-        if (stderr) {
-          console.error('Python stderr output:', stderr);
+        if (stderrText) {
+          console.error('Python stderr output:', stderrText);
         }
-        if (stdout) {
-          console.error('Python stdout output:', stdout);
+        if (stdoutText) {
+          console.error('Python stdout output:', stdoutText);
         }
-        const detail = `${stderr ? ': ' + stderr.trim() : ''}${stdout.trim() ? '\n' + stdout.trim() : ''}`;
+        const detail = `${stderrText ? ': ' + stderrText.trim() : ''}${stdoutText.trim() ? '\n' + stdoutText.trim() : ''}`;
         reject(new Error(`process exited with code ${code}${detail}`));
         return;
       }
       console.log(`${fileName} finished.`);
-      const allOutput = stdoutLines.join('');
-      const lines = allOutput.split('\n').filter((l: string) => l.trim());
+      const lines = stdoutText.split('\n').filter((l: string) => l.trim());
       resolve(lines);
     });
 

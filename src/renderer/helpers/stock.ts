@@ -339,47 +339,174 @@ export interface BatchStockQuote {
 }
 
 /**
- * 批量实时行情推送（东财 ulist/sse）
+ * 批量实时行情推送（东财 ulist/sse，SSE 失效时自动降级为 ulist.np/get 轮询）
  *
  * 与分时推送互补：`trends2/sse` 是每只股票一条连接、而且要等分时数据到达才有值，
  * 列表首次进入 / 翻页时涨幅和 5 分钟涨速可能长时间空着。这里一条连接就能拿到
  * 整页股票的官方涨跌幅（f3）与 5 分钟涨跌幅（f11），没有分时也能直接显示。
  *
+ * 三层保障（2026-12 修复「涨幅/5分钟涨速数据不刷新、乱跳动」）：
+ * 1) **字段级累积合并**：东财 SSE 首条为全量、之后只推「变化的字段」
+ *    （实测增量可能只带 f2/f11 而缺 f3）。若整条替换会把已收到的涨幅清成 null，
+ *    列表值会被打回板块快照的旧值。这里按代码累积合并原始字段，缺的字段沿用上次值。
+ * 2) **轮询降级**：东财对 ulist/sse 可能持续返回空响应（ERR_EMPTY_RESPONSE，疑似限流，
+ *    浏览器直连同样失败）。SSE 连接失败时自动改为 ulist.np/get 轮询
+ *    （不带 fltt，与 SSE 同为放大 100 的整数口径），交易时段始终有实时值。
+ * 3) **主机轮换重试**：每 60s 重新建立 SSE（随机换 push2 主机），接口恢复后自动停掉轮询。
+ *
  * 注意：接口未带 fltt，返回值是放大 100 的整数，需要除以 100。
  */
-export function BatchStockQuotePush(secids: string[], callback: (quotes: Record<string, BatchStockQuote>) => void) {
-  return new EastmoneyStockDetailsPush({
-    secids,
-    success: (data: { diff?: Record<string, any> }) => {
-      const diff = data?.diff || {};
-      const quotes: Record<string, BatchStockQuote> = {};
-      Object.values(diff).forEach((d: any) => {
-        const code = String(d?.f12 || '').trim();
-        if (!code) {
-          return;
-        }
-        const zdf = Number(d?.f3);
-        const zx = Number(d?.f2);
-        const zdd = Number(d?.f4);
-        // f11 = 5 分钟涨跌幅；个别标的（停牌/新股）不返回时退化用 f22（涨速）
-        const cm5Raw = Number(d?.f11);
-        const csRaw = Number(d?.f22);
-        const cm5 = Number.isFinite(cm5Raw) ? cm5Raw : csRaw;
-        quotes[code] = {
-          zdf: Number.isFinite(zdf) ? Number((zdf / 100).toFixed(2)) : null,
-          cm5: Number.isFinite(cm5) ? Number((cm5 / 100).toFixed(2)) : null,
-          zx: Number.isFinite(zx) && zx > 0 ? Number((zx / 100).toFixed(2)) : null,
-          zdd: Number.isFinite(zdd) ? Number((zdd / 100).toFixed(2)) : null,
-        };
+export function BatchStockQuotePush(secids: string[], callback: (quotes: Record<string, BatchStockQuote>) => void): {
+  close: () => void;
+} {
+  /** code -> 原始字段累积记录（跨 SSE 增量与轮询共用，保证字段齐全） */
+  const accumulated: Record<string, any> = {};
+  /** code -> 上次回调出去的行情（用于变化检测，避免无谓的重渲染） */
+  const emitted: Record<string, BatchStockQuote> = {};
+  let closed = false;
+  let push: EastmoneyStockDetailsPush | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const quoteOf = (d: any): BatchStockQuote => {
+    const zdf = Number(d?.f3);
+    const zx = Number(d?.f2);
+    const zdd = Number(d?.f4);
+    // f11 = 5 分钟涨跌幅；个别标的（停牌/新股）不返回时退化用 f22（涨速）
+    const cm5Raw = Number(d?.f11);
+    const csRaw = Number(d?.f22);
+    const cm5 = Number.isFinite(cm5Raw) ? cm5Raw : csRaw;
+    return {
+      zdf: Number.isFinite(zdf) ? Number((zdf / 100).toFixed(2)) : null,
+      cm5: Number.isFinite(cm5) ? Number((cm5 / 100).toFixed(2)) : null,
+      zx: Number.isFinite(zx) && zx > 0 ? Number((zx / 100).toFixed(2)) : null,
+      zdd: Number.isFinite(zdd) ? Number((zdd / 100).toFixed(2)) : null,
+    };
+  };
+
+  /** 合并一批原始记录并回调其中有变化的股票（diff 可能是数组或按下标的对象） */
+  const mergeRecords = (diff: any) => {
+    const records: any[] = Array.isArray(diff) ? diff : Object.values(diff || {});
+    const changed: Record<string, BatchStockQuote> = {};
+    records.forEach((d: any) => {
+      const code = String(d?.f12 || '').trim();
+      if (!code) {
+        return;
+      }
+      accumulated[code] = { ...(accumulated[code] || {}), ...d };
+      const q = quoteOf(accumulated[code]);
+      const old = emitted[code];
+      if (old && old.zdf === q.zdf && old.cm5 === q.cm5 && old.zx === q.zx && old.zdd === q.zdd) {
+        return;
+      }
+      emitted[code] = q;
+      changed[code] = q;
+    });
+    if (Object.keys(changed).length) {
+      callback(changed);
+    }
+  };
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const pollOnce = async () => {
+    if (closed) {
+      return;
+    }
+    try {
+      const { got } = window.contextModules;
+      const rnd = Math.floor(Math.random() * 98) + 1;
+      const {
+        body: { data },
+      } = await got<any>(`https://${rnd}.push2.eastmoney.com/api/qt/ulist.np/get`, {
+        searchParams: {
+          invt: 2,
+          fields: 'f12,f13,f2,f4,f3,f11,f22',
+          secids: secids.join(','),
+          ut: '6d2ffaa6a585d612eda28417681d58fb',
+          _: Date.now(),
+        },
+        responseType: 'json',
       });
-      if (Object.keys(quotes).length) {
-        callback(quotes);
+      mergeRecords(data?.diff);
+    } catch (e) {
+      // 轮询失败：等下一轮（5s）再试
+    }
+  };
+
+  const startPolling = () => {
+    if (closed || pollTimer) {
+      return;
+    }
+    void pollOnce();
+    pollTimer = setInterval(() => void pollOnce(), 5000);
+  };
+
+  const closeSse = () => {
+    if (push) {
+      try {
+        push.close();
+      } catch (e) {
+        // ignore
+      }
+      push = null;
+    }
+  };
+
+  const scheduleSseRetry = () => {
+    if (closed || sseRetryTimer) {
+      return;
+    }
+    // 60s 后换随机主机重建 SSE（构造函数里 RandomEastmoneyUrl 自动换主机），恢复即停轮询
+    sseRetryTimer = setTimeout(() => {
+      sseRetryTimer = null;
+      connectSse();
+    }, 60000);
+  };
+
+  const connectSse = () => {
+    if (closed) {
+      return;
+    }
+    closeSse();
+    push = new EastmoneyStockDetailsPush({
+      secids,
+      success: (data: { diff?: Record<string, any> }) => {
+        // SSE 正常出数：轮询没必要双跑
+        stopPolling();
+        mergeRecords(data?.diff);
+      },
+      error: () => {
+        // 数据层错误（rc!=0）：SSE 保留，先靠轮询兜底
+        startPolling();
+      },
+      connectionError: () => {
+        // 连接层错误（空响应/限流等）：关闭由本函数接管，改轮询 + 定时换主机重连
+        closeSse();
+        startPolling();
+        scheduleSseRetry();
+      },
+    });
+  };
+
+  connectSse();
+
+  return {
+    close: () => {
+      closed = true;
+      closeSse();
+      stopPolling();
+      if (sseRetryTimer) {
+        clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
       }
     },
-    error: () => {
-      // 推送失败不影响列表：涨幅/涨速回退到板块快照与分时自算值
-    },
-  });
+  };
 }
 
 export function SingleStockTrendPush(

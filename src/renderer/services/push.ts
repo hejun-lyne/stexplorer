@@ -65,7 +65,17 @@ export class EastmoneySingleStockPush {
 export class EastmoneyStockDetailsPush {
   es: EventSource;
 
-  constructor(options: { secids: string[]; success: (data: any) => void; error: (message: string) => void }) {
+  constructor(options: {
+    secids: string[];
+    success: (data: any) => void;
+    error: (message: string) => void;
+    /**
+     * 连接层错误回调（建立连接失败 / 连接中断，如东财限流返回 ERR_EMPTY_RESPONSE）。
+     * 不传时保持原生 EventSource 的自动重连行为；
+     * 传入后由调用方自行接管重连（关闭实例、轮询降级等），本类不再自动重试。
+     */
+    connectionError?: () => void;
+  }) {
     // f11：5 分钟涨跌幅（与 f3 同为放大 100 的整数），列表的「5分钟涨速」直接用它，
     // 不需要再为每只股票单独拉一条分时连接
     const fields = 'f12,f13,f19,f14,f139,f148,f2,f4,f1,f125,f18,f3,f152,f5,f30,f31,f32,f6,f8,f7,f10,f11,f22,f9,f112,f100';
@@ -88,6 +98,11 @@ export class EastmoneyStockDetailsPush {
         options.success(response.data);
       }
     };
+    if (options.connectionError) {
+      // 原生 EventSource 对连接失败会按固定间隔对同一 URL 无限重连，
+      // 东财限流时（返回空响应）重连只会持续触发限流。交给调用方接管。
+      this.es.onerror = () => options.connectionError!();
+    }
   }
 
   close() {

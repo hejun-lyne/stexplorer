@@ -284,9 +284,9 @@ def main() -> None:
         set_db_root(args.storage_path)
     api = UserDataAPI()
     if args.action == "migrate":
-        print(json.dumps(api.migrate_from_stock_db(), ensure_ascii=False))
+        print(json.dumps(api.migrate_from_stock_db(), ensure_ascii=True))
     else:
-        print(json.dumps(api.info(), ensure_ascii=False))
+        print(json.dumps(api.info(), ensure_ascii=True))
 
 
 if __name__ == "__main__":

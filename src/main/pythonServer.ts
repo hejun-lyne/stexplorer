@@ -16,6 +16,7 @@ import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import { app, BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 
 /**
  * 走常驻进程的脚本；其余脚本（如 hello.py）仍回退到「每次 spawn」。
@@ -36,6 +37,8 @@ interface PendingTask {
 interface PyChild {
   proc: ChildProcessWithoutNullStreams;
   stdoutBuffer: string;
+  stdoutDecoder: StringDecoder;
+  stderrDecoder: StringDecoder;
   pending: Map<number, PendingTask>;
   seq: number;
 }
@@ -169,7 +172,14 @@ class PythonService {
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }) as ChildProcessWithoutNullStreams;
 
-    const child: PyChild = { proc, stdoutBuffer: '', pending: new Map(), seq: 0 };
+    const child: PyChild = {
+      proc,
+      stdoutBuffer: '',
+      stdoutDecoder: new StringDecoder('utf8'),
+      stderrDecoder: new StringDecoder('utf8'),
+      pending: new Map(),
+      seq: 0,
+    };
 
     // spawn 失败（解释器/脚本/cwd 不存在）时 stdin 会立刻 EPIPE；
     // 没有 error 监听器就会冒泡成 Electron 的 Uncaught Exception 把应用打挂
@@ -184,7 +194,11 @@ class PythonService {
     console.log(`[py] 启动常驻进程: ${fileName} #${pool.length} (${this.pythonPath})`);
 
     proc.stdout.on('data', (data: Buffer) => {
-      child.stdoutBuffer += data.toString();
+      // 重要：管道按任意字节边界分块，跨块的多字节 UTF-8 字符如果逐块 toString()，
+      // 会被逐字节替换成 U+FFFD 乱码（曾导致股票配置里的中文标签持久化损坏，
+      // 如「军工」→「军���」）。StringDecoder 会缓存不完整的字节序列，
+      // 待下一个数据块到齐后再完整解码。
+      child.stdoutBuffer += child.stdoutDecoder.write(data);
       let idx = child.stdoutBuffer.indexOf('\n');
       while (idx >= 0) {
         const line = child.stdoutBuffer.slice(0, idx).trim();
@@ -198,7 +212,8 @@ class PythonService {
 
     // python 侧的诊断输出统一走 stderr，直接打到主进程控制台
     proc.stderr.on('data', (data: Buffer) => {
-      const text = data.toString().trim();
+      // 与 stdout 同理，走 StringDecoder 避免跨块中文字符乱码
+      const text = child.stderrDecoder.write(data).trim();
       if (text) {
         console.log(`[py:${fileName}] ${text}`);
       }

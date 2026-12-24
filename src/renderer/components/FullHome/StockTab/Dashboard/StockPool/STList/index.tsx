@@ -3593,10 +3593,15 @@ const STList: React.FC<STListProps> = ({
         // 优先级：批量行情推送（官方 f3/f11，一条连接覆盖整页）→ 当日分时自算 → 板块快照
         const live = intradayQuoteByCode[rowCode];
         const rt = realtimeQuoteByCode[rowCode];
+        // 训练模式下板块快照不能用：Tushare 快照的 zdf 是「训练日全天收盘涨跌幅」（对盘中回放
+        // 是未来数据），cm5 是数据源硬编码的 0；涨幅/涨速必须以「按推进时刻截断分时」算出的
+        // 行内值为准（由时间推进的 computeTodayScoreRows 写入 row.zdf / row.cm5）。
+        // rt / live 在训练模式下本来就不订阅，这里只是把快照从优先级里摘掉。
+        const staleQuote = ontrain ? undefined : quote;
         return {
           ...row,
-          zdf: rt?.zdf ?? live?.zdf ?? quote?.zdf ?? row.zdf ?? null,
-          cm5: rt?.cm5 ?? live?.cm5 ?? quote?.cm5 ?? row.cm5 ?? null,
+          zdf: rt?.zdf ?? live?.zdf ?? staleQuote?.zdf ?? row.zdf ?? null,
+          cm5: rt?.cm5 ?? live?.cm5 ?? staleQuote?.cm5 ?? row.cm5 ?? null,
           cs: quote?.cs ?? row.cs ?? null,
           strength: score?.scoreRel ?? null,
           strengthAbs: score?.scoreAbs ?? null,

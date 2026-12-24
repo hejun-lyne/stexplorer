@@ -119,12 +119,16 @@ def _json_clean(value):
 
 
 def _emit(real_stdout, payload):
+    # ensure_ascii=True：协议行输出为纯 ASCII（中文统一转 \uXXXX 转义）。
+    # 这样即使主进程侧对 stdout 按数据块拼接时切在多字节字符中间，
+    # 也不会产生 U+FFFD 乱码（曾导致股票配置里的中文标签持久化损坏）。
+    # JSON.parse 会对 \uXXXX 转义无损还原，功能不受影响。
     try:
-        text = json.dumps(_json_clean(payload), ensure_ascii=False, cls=_Encoder, allow_nan=False)
+        text = json.dumps(_json_clean(payload), ensure_ascii=True, cls=_Encoder, allow_nan=False)
     except Exception as e:
         text = json.dumps(
             {'id': payload.get('id'), 'ok': False, 'error': 'encode error: %s' % e, 'logs': []},
-            ensure_ascii=False,
+            ensure_ascii=True,
         )
     real_stdout.write(text + '\n')
     real_stdout.flush()
