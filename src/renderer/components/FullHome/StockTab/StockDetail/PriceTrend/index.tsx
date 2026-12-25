@@ -389,6 +389,30 @@ function getyAxis(darkMode: boolean, steps = [] as any[], showChouma = false) {
   }
   return axises;
 }
+/**
+ * 判断「实时视图」的缓存分时是否不完整/陈旧，需要重新拉完整分时。
+ * 背景：盘中缓存的分时到收盘后仍是半截（如只到 13:47），而收盘后 SSE 断开、
+ * 旧逻辑又因「缓存非空」不再请求，导致分时图截断。这里主动识别并触发补全。
+ * 规则：非当日→陈旧；收盘后(>=15:00)末根未到 15:00→不完整；盘中落后当前>3分钟→陈旧。
+ */
+function isLiveTrendStale(trends: Stock.TrendItem[]): boolean {
+  if (!trends || !trends.length) return true;
+  const dt = String(trends[trends.length - 1]?.datetime || '');
+  const m = dt.match(/(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/);
+  if (!m) return true;
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  if (m[1] !== today) return true;
+  const [hh, mm] = m[2].split(':').map(Number);
+  const lastMin = hh * 60 + mm;
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const closeMin = 15 * 60;
+  if (nowMin >= closeMin) return lastMin < closeMin;
+  if (nowMin < 9 * 60 + 30) return false; // 盘前不强制补全
+  return nowMin - lastMin > 3;
+}
+
 function getTrendSeries(trends: Stock.TrendItem[], color: string, markLines: any[]) {
   return {
     data: trends.map(({ current }) => current),
@@ -2200,7 +2224,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       cacheKey: `GetStockBankuaisFromEastmoney/${secid}`,
     });
     useEffect(() => {
-      if (!trendData.trends.length) {
+      if (!trendData.trends.length || isLiveTrendStale(trendData.trends)) {
         // 训练模式的分时来自训练日历史分时（runGetTrainTrends），这里不再请求实时分时：
         // 实时分时整日都会返回，绕开训练时钟就等于提前看到未来
         if (!backtestDate && !trainActive && !requestTrends) {
@@ -2234,6 +2258,18 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         };
       }
     }, [active]);
+
+    // 盘中兜底：SSE 推送失效/限流时缓存会落后，按分钟检测陈旧并拉完整分时补全
+    useInterval(
+      () => {
+        if (backtestDate || trainActive || viewingHistTrend) return;
+        if (!requestTrends && isLiveTrendStale(trendDataRef.current.trends)) {
+          setRequestTrends(true);
+          runGetTrends(kLineApiSourceSetting, secid);
+        }
+      },
+      active && Utils.JudgeWorkDayTime(new Date().getTime()) ? 60 * 1000 : undefined
+    );
 
     const [cmTop, setCMTop] = useState('70%');
     const [range, setRange] = useState({

@@ -22,7 +22,7 @@ import { createMainWindow, creatWorkerWindow } from './window';
 import log from 'electron-log';
 import * as fs from 'fs';
 import path from 'path';
-import { exec, spawn } from 'child_process';
+import { exec, execFileSync, spawn } from 'child_process';
 import { StringDecoder } from 'string_decoder';
 import { Worker } from 'worker_threads';
 import { resolve } from 'path';
@@ -1166,6 +1166,142 @@ async function init() {
     }
   });
   
+  // ===== 股票画像：TeleAgent 文件桥接 =====
+  // 桥接目录 <storage>/agent_bridge/{requests,responses,done}
+  // stexplorer 写 requests/{requestId}.json（含数据快照）后立即派发 TeleAgent 任务（按需触发），
+  // 另有交易时段低频 cron 兜底；TeleAgent 生成画像后写 responses/{requestId}.json
+  // 并把请求移入 done/，渲染进程轮询 responses。
+  const getAgentBridgeDir = () => path.join(localFileStorage.getStoragePath(), 'agent_bridge');
+  const isValidBridgeId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9_.-]+$/.test(id);
+
+  // 按需触发：读取 agent_bridge/config.json 里的 jobId/cliPath/nodeDir，spawn CLI 立即派发任务。
+  // 注意：
+  // 1) GUI 应用 PATH 精简（不含 node），CLI 是 bash 包装脚本内部 exec node，
+  //    必须把 cfg.nodeDir 拼进 PATH 并设 OPENCODE_NODE_PATH，否则静默失败；
+  // 2) 调度 daemon 的 API 令牌由 TeleAgent 运行时注入到进程环境（不落盘，重启会变），
+  //    因此从调度 daemon 进程的 env 动态读取 SCHEDULER_API_TOKEN / state 文件，
+  //    取不到则跳过本次触发，由低频兜底巡检接管。
+  const resolveSchedulerEnv = (): { token?: string; stateFile?: string } => {
+    try {
+      const out = execFileSync('ps', ['eww', '-ax'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      const line = out.split('\n').find((l) => l.includes('scheduler/index.cjs') && l.includes(' daemon'));
+      if (!line) return {};
+      const token = line.match(/SCHEDULER_API_TOKEN=([^\s]+)/)?.[1];
+      const stateFile = line.match(/SCHEDULER_DAEMON_STATE_FILE=([^\s]+)/)?.[1];
+      return { token, stateFile };
+    } catch (e) {
+      return {};
+    }
+  };
+
+  let lastProfileDispatchAt = 0;
+  const triggerProfileTask = () => {
+    try {
+      const now = Date.now();
+      if (now - lastProfileDispatchAt < 5000) return; // 5秒防抖，避免连点重复派发
+      const configFile = path.join(getAgentBridgeDir(), 'config.json');
+      if (!fs.existsSync(configFile)) return;
+      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf-8'));
+      if (!cfg?.jobId || !cfg?.cliPath || !fs.existsSync(cfg.cliPath)) return;
+      lastProfileDispatchAt = now;
+      const env = { ...process.env };
+      if (cfg.nodeDir) {
+        env.PATH = `${cfg.nodeDir}:${process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin'}`;
+        env.OPENCODE_NODE_PATH = path.dirname(cfg.nodeDir); // .../runtimes/node，内部含 bin/node
+      }
+      if (!env.SCHEDULER_API_TOKEN) {
+        const sched = resolveSchedulerEnv();
+        if (sched.token) env.SCHEDULER_API_TOKEN = sched.token;
+        if (sched.stateFile && !env.SCHEDULER_DAEMON_STATE_FILE) env.SCHEDULER_DAEMON_STATE_FILE = sched.stateFile;
+      }
+      // CLI 输出追加到 dispatch.log 便于排查（子进程直接写文件，不经 JS 消费，规避分块解码乱码）
+      let outFd: number | null = null;
+      try {
+        outFd = fs.openSync(path.join(getAgentBridgeDir(), 'dispatch.log'), 'a');
+        fs.writeSync(outFd, `\n[${new Date().toISOString()}] dispatch ${cfg.jobId} token=${env.SCHEDULER_API_TOKEN ? 'yes' : 'no'}\n`);
+      } catch (e) {
+        outFd = null;
+      }
+      if (!env.SCHEDULER_API_TOKEN) {
+        console.warn('[Main] profile task dispatch skipped: 无法获取 TeleAgent 调度令牌');
+        if (outFd !== null) { try { fs.closeSync(outFd); } catch (e) { /* ignore */ } }
+        return;
+      }
+      const child = spawn(cfg.cliPath, ['run', cfg.jobId], {
+        detached: true,
+        env,
+        stdio: ['ignore', outFd ?? 'ignore', outFd ?? 'ignore'],
+      });
+      child.on('error', (e) => console.error('[Main] profile task dispatch error:', e.message));
+      child.on('exit', (code, signal) => console.log(`[Main] profile task dispatch exit: code=${code} signal=${signal}`));
+      child.unref();
+      if (outFd !== null) {
+        try { fs.closeSync(outFd); } catch (e) { /* ignore */ }
+      }
+      console.log('[Main] profile task dispatch triggered:', cfg.jobId);
+    } catch (e: any) {
+      console.error('[Main] triggerProfileTask failed:', e?.message);
+    }
+  };
+
+  ipcMain.handle('stock-profile-request', async (_event, { requestId, code, secid, name, snapshot }) => {
+    try {
+      if (!isValidBridgeId(requestId)) {
+        return { success: false, error: '非法 requestId' };
+      }
+      const bridgeDir = getAgentBridgeDir();
+      for (const sub of ['requests', 'responses', 'done']) {
+        fs.mkdirSync(path.join(bridgeDir, sub), { recursive: true });
+      }
+      const payload = {
+        task: 'stock-profile',
+        requestId,
+        code,
+        secid,
+        name,
+        requestedAt: new Date().toISOString(),
+        snapshot,
+      };
+      fs.writeFileSync(path.join(bridgeDir, 'requests', `${requestId}.json`), JSON.stringify(payload, null, 2), 'utf-8');
+      console.log('[Main] stock-profile request written:', requestId);
+      triggerProfileTask();
+      return { success: true, requestId, bridgeDir };
+    } catch (error: any) {
+      console.error('[Main] stock-profile-request error:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle('stock-profile-response', async (_event, { requestId }) => {
+    try {
+      if (!isValidBridgeId(requestId)) {
+        return { status: 'error', error: '非法 requestId' };
+      }
+      const file = path.join(getAgentBridgeDir(), 'responses', `${requestId}.json`);
+      if (!fs.existsSync(file)) {
+        return { status: 'pending' };
+      }
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      return { status: 'done', ...parsed };
+    } catch (error: any) {
+      // 响应文件可能正在写入（读到半截 JSON），按 pending 处理下轮重试
+      return { status: 'pending' };
+    }
+  });
+
+  ipcMain.handle('stock-profile-bridge-info', async () => {
+    try {
+      const bridgeDir = getAgentBridgeDir();
+      const requestsDir = path.join(bridgeDir, 'requests');
+      const pending = fs.existsSync(requestsDir)
+        ? fs.readdirSync(requestsDir).filter((f) => f.endsWith('.json')).length
+        : 0;
+      return { success: true, bridgeDir, pending };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
+  });
+
   ipcMain.handle('set-local-storage-path', (event, { dirPath }) => {
     try {
       const result = localFileStorage.setCustomStoragePath(dirPath || null);

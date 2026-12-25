@@ -31,6 +31,7 @@ import PeriodMark from './MustRead/PeriodMark';
 import Guba from './MustRead/GuBa';
 import TencentQuote from './MustRead/TencentQuote';
 import KimiAnalysis from './KimiAnalysis';
+import StockProfile from './StockProfile';
 import Holdings from './Holdings';
 import * as Utils from '@/utils';
 import * as TrainFilter from '@/utils/trainFilter';
@@ -270,6 +271,9 @@ const StockDetail: React.FC<StockDetailProps> = ({ secid, active, name, firstQSA
                       onTimelineClicked={setTimelineDate}
                     />
                   </Tabs.TabPane> */}
+                  <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>画像</span>} key={'profile'}>
+                    <StockProfile stock={nDetails} trends={trends} klines={klines || undefined} active={active} />
+                  </Tabs.TabPane>
                   <Tabs.TabPane tab={<span style={{ padding: '0 20px' }}>Kimi 分析</span>} key={'kimi'}>
                     <KimiAnalysis stock={nDetails} trends={trends} klines={klines || undefined} active={active} />
                   </Tabs.TabPane>
