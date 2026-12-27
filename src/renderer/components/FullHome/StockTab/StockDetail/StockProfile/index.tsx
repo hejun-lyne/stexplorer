@@ -82,12 +82,12 @@ const StockProfile: React.FC<StockProfileProps> = ({ stock, trends, klines }) =>
       }
       requestIdRef.current = requestId;
       const startedAt = Date.now();
-      setStatusText('已提交，TeleAgent 正在联网分析并生成画像（约 1~3 分钟）...');
+      setStatusText('已提交，等待 TeleAgent 巡检任务取件（每 5 分钟一次，通常 5~7 分钟返回）...');
 
       const poll = async () => {
         if (requestIdRef.current !== requestId) return;
         if (Date.now() - startedAt > StockProfileService.POLL_TIMEOUT) {
-          setError('等待超时：请确认 TeleAgent 桌面端正在运行、画像巡检定时任务已启用，然后重新生成。');
+          setError('等待超时：请确认 TeleAgent 桌面端正在运行，且「个股画像巡检」定时任务已启用（09:00–23:59 每 5 分钟巡检一次），然后重新生成。');
           generatingRef.current = false;
           setGenerating(false);
           setStatusText('');
@@ -187,7 +187,8 @@ const StockProfile: React.FC<StockProfileProps> = ({ stock, trends, klines }) =>
               <div className={styles.emptyTitle}>TeleAgent 深度画像</div>
               <div className={styles.emptyDesc}>
                 点击生成后，stexplorer 会把本股的数据快照（K线/资讯/题材/龙虎榜/资金流）写入桥接目录，
-                由 TeleAgent 联网检索热点事件、题材热度与人气后生成画像卡，约 1~3 分钟返回。
+                由 TeleAgent 联网检索热点事件、题材热度与人气后生成画像卡。
+                巡检任务每 5 分钟取件一次（09:00–23:59），通常 5~7 分钟返回。
                 画像侧重热点事件、题材、人气与成交活跃度，基本面仅作排雷提示。
                 需保持 TeleAgent 桌面端运行。
               </div>

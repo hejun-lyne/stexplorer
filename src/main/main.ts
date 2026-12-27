@@ -22,7 +22,7 @@ import { createMainWindow, creatWorkerWindow } from './window';
 import log from 'electron-log';
 import * as fs from 'fs';
 import path from 'path';
-import { exec, execFileSync, spawn } from 'child_process';
+import { exec, spawn } from 'child_process';
 import { StringDecoder } from 'string_decoder';
 import { Worker } from 'worker_threads';
 import { resolve } from 'path';
@@ -1168,81 +1168,15 @@ async function init() {
   
   // ===== 股票画像：TeleAgent 文件桥接 =====
   // 桥接目录 <storage>/agent_bridge/{requests,responses,done}
-  // stexplorer 写 requests/{requestId}.json（含数据快照）后立即派发 TeleAgent 任务（按需触发），
-  // 另有交易时段低频 cron 兜底；TeleAgent 生成画像后写 responses/{requestId}.json
-  // 并把请求移入 done/，渲染进程轮询 responses。
+  // stexplorer 只负责写 requests/{requestId}.json（含数据快照）；TeleAgent 侧的
+  // 「个股画像巡检」定时任务每 5 分钟（09:00–23:59，Asia/Shanghai）取件，联网检索后
+  // 写 responses/{requestId}.json 并把请求移入 done/，渲染进程轮询 responses。
+  //
+  // 这里不做按需派发：TeleAgent 的 ais CLI 需要逐次签发的运行令牌
+  // （AIS_RUN_TOKEN + 本机 endpoint），令牌不面向外部进程发放，Electron 主进程
+  // 无法自行触发任务。取件延迟由巡检周期决定，最长约 5 分钟。
   const getAgentBridgeDir = () => path.join(localFileStorage.getStoragePath(), 'agent_bridge');
   const isValidBridgeId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9_.-]+$/.test(id);
-
-  // 按需触发：读取 agent_bridge/config.json 里的 jobId/cliPath/nodeDir，spawn CLI 立即派发任务。
-  // 注意：
-  // 1) GUI 应用 PATH 精简（不含 node），CLI 是 bash 包装脚本内部 exec node，
-  //    必须把 cfg.nodeDir 拼进 PATH 并设 OPENCODE_NODE_PATH，否则静默失败；
-  // 2) 调度 daemon 的 API 令牌由 TeleAgent 运行时注入到进程环境（不落盘，重启会变），
-  //    因此从调度 daemon 进程的 env 动态读取 SCHEDULER_API_TOKEN / state 文件，
-  //    取不到则跳过本次触发，由低频兜底巡检接管。
-  const resolveSchedulerEnv = (): { token?: string; stateFile?: string } => {
-    try {
-      const out = execFileSync('ps', ['eww', '-ax'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-      const line = out.split('\n').find((l) => l.includes('scheduler/index.cjs') && l.includes(' daemon'));
-      if (!line) return {};
-      const token = line.match(/SCHEDULER_API_TOKEN=([^\s]+)/)?.[1];
-      const stateFile = line.match(/SCHEDULER_DAEMON_STATE_FILE=([^\s]+)/)?.[1];
-      return { token, stateFile };
-    } catch (e) {
-      return {};
-    }
-  };
-
-  let lastProfileDispatchAt = 0;
-  const triggerProfileTask = () => {
-    try {
-      const now = Date.now();
-      if (now - lastProfileDispatchAt < 5000) return; // 5秒防抖，避免连点重复派发
-      const configFile = path.join(getAgentBridgeDir(), 'config.json');
-      if (!fs.existsSync(configFile)) return;
-      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf-8'));
-      if (!cfg?.jobId || !cfg?.cliPath || !fs.existsSync(cfg.cliPath)) return;
-      lastProfileDispatchAt = now;
-      const env = { ...process.env };
-      if (cfg.nodeDir) {
-        env.PATH = `${cfg.nodeDir}:${process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin'}`;
-        env.OPENCODE_NODE_PATH = path.dirname(cfg.nodeDir); // .../runtimes/node，内部含 bin/node
-      }
-      if (!env.SCHEDULER_API_TOKEN) {
-        const sched = resolveSchedulerEnv();
-        if (sched.token) env.SCHEDULER_API_TOKEN = sched.token;
-        if (sched.stateFile && !env.SCHEDULER_DAEMON_STATE_FILE) env.SCHEDULER_DAEMON_STATE_FILE = sched.stateFile;
-      }
-      // CLI 输出追加到 dispatch.log 便于排查（子进程直接写文件，不经 JS 消费，规避分块解码乱码）
-      let outFd: number | null = null;
-      try {
-        outFd = fs.openSync(path.join(getAgentBridgeDir(), 'dispatch.log'), 'a');
-        fs.writeSync(outFd, `\n[${new Date().toISOString()}] dispatch ${cfg.jobId} token=${env.SCHEDULER_API_TOKEN ? 'yes' : 'no'}\n`);
-      } catch (e) {
-        outFd = null;
-      }
-      if (!env.SCHEDULER_API_TOKEN) {
-        console.warn('[Main] profile task dispatch skipped: 无法获取 TeleAgent 调度令牌');
-        if (outFd !== null) { try { fs.closeSync(outFd); } catch (e) { /* ignore */ } }
-        return;
-      }
-      const child = spawn(cfg.cliPath, ['run', cfg.jobId], {
-        detached: true,
-        env,
-        stdio: ['ignore', outFd ?? 'ignore', outFd ?? 'ignore'],
-      });
-      child.on('error', (e) => console.error('[Main] profile task dispatch error:', e.message));
-      child.on('exit', (code, signal) => console.log(`[Main] profile task dispatch exit: code=${code} signal=${signal}`));
-      child.unref();
-      if (outFd !== null) {
-        try { fs.closeSync(outFd); } catch (e) { /* ignore */ }
-      }
-      console.log('[Main] profile task dispatch triggered:', cfg.jobId);
-    } catch (e: any) {
-      console.error('[Main] triggerProfileTask failed:', e?.message);
-    }
-  };
 
   ipcMain.handle('stock-profile-request', async (_event, { requestId, code, secid, name, snapshot }) => {
     try {
@@ -1264,7 +1198,6 @@ async function init() {
       };
       fs.writeFileSync(path.join(bridgeDir, 'requests', `${requestId}.json`), JSON.stringify(payload, null, 2), 'utf-8');
       console.log('[Main] stock-profile request written:', requestId);
-      triggerProfileTask();
       return { success: true, requestId, bridgeDir };
     } catch (error: any) {
       console.error('[Main] stock-profile-request error:', error);

@@ -3,7 +3,8 @@
  *
  * 机制：点击生成 → 采集本地数据快照（复用 Kimi 分析的工具执行器）→
  * 主进程写 <storage>/agent_bridge/requests/{requestId}.json →
- * TeleAgent 定时任务（每分钟巡检）联网检索事件/题材/人气后生成画像 markdown →
+ * TeleAgent「个股画像巡检」定时任务（09:00–23:59 每 5 分钟）取件，
+ * 联网检索事件/题材/人气后生成画像 markdown →
  * 写 responses/{requestId}.json → 渲染进程每 3 秒轮询 → 展示并按股票缓存。
  */
 import { Stock } from '@/types/stock';
@@ -20,7 +21,8 @@ export interface ProfileResult {
 
 export const PROFILE_TABLE = 'stock_profile';
 export const POLL_INTERVAL = 3000;
-export const POLL_TIMEOUT = 8 * 60 * 1000;
+// 最长等待：取件最长 5 分钟 + 生成 1~3 分钟，留足余量避免误报超时
+export const POLL_TIMEOUT = 12 * 60 * 1000;
 
 const ipc = () => window.contextModules.electron.ipcRenderer;
 
