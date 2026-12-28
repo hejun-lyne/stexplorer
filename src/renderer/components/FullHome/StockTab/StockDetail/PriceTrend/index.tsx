@@ -1948,16 +1948,59 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
       // 否则合成K线的成交量/成交额会把其它交易日的量一起累加，表现为异常大。
       const dayTrends = trends.filter((t) => String(t?.datetime || '').substring(0, 10) === dateStr);
       const src = dayTrends.length ? dayTrends : trends;
-      let kp = src[0].current;
-      let sp = src[src.length - 1].current;
-      let zg = src[0].current;
-      let zd = src[0].current;
-      let cjl = 0;
+      // 按时间去重（保留后到的）：实时拼接/多来源拼接可能产生同一分钟的重复记录，直接累加会重复计量
+      const byTime = new Map<string, Stock.TrendItem>();
       for (const t of src) {
+        const dt = String(t?.datetime || '');
+        if (dt) byTime.set(dt, t);
+      }
+      const list = Array.from(byTime.values()).sort((a, b) =>
+        String(a.datetime).localeCompare(String(b.datetime))
+      );
+      // 集合竞价口径归一：腾讯分钟/分笔源带独立 09:25 竞价 bar（09:30 是首根连续竞价分钟），
+      // 东财 trends2 / Tushare 1分钟则把竞价量并入 09:30。两类序列混拼时竞价量会被计两次。
+      // 统一成「无 09:25、竞价并入 09:30」：09:30 量与 09:25 相同说明已含竞价（混源旧数据），
+      // 直接丢弃 09:25；否则把 09:25 的量并入 09:30。
+      const hhmmOf = (t: Stock.TrendItem) => {
+        const dt = String(t?.datetime || '');
+        return dt.length >= 16 ? dt.substring(11, 16) : dt.substring(0, 5);
+      };
+      const i25 = list.findIndex((t) => hhmmOf(t) === '09:25');
+      if (i25 >= 0) {
+        const v25 = list[i25].vol || 0;
+        const i30 = list.findIndex((t) => hhmmOf(t) === '09:30');
+        if (i30 >= 0) {
+          if ((list[i30].vol || 0) !== v25) {
+            list[i30] = { ...list[i30], vol: (list[i30].vol || 0) + v25 };
+          }
+          list.splice(i25, 1);
+        }
+      }
+      // 午后首分钟同类去重：腾讯标 13:00、Tushare/东财标 13:01，量相同说明是混源重复行
+      const i1300 = list.findIndex((t) => hhmmOf(t) === '13:00');
+      const i1301 = list.findIndex((t) => hhmmOf(t) === '13:01');
+      if (i1300 >= 0 && i1301 >= 0 && (list[i1300].vol || 0) === (list[i1301].vol || 0)) {
+        list.splice(i1300, 1);
+      }
+      if (!list.length) return null;
+      let kp = list[0].current;
+      let sp = list[list.length - 1].current;
+      let zg = list[0].current;
+      let zd = list[0].current;
+      let cjl = 0;
+      let cjeApprox = 0;
+      let lastAvg = 0;
+      for (const t of list) {
         if (t.current > zg) zg = t.current;
         if (t.current < zd) zd = t.current;
         cjl += t.vol || 0;
+        // 各分时源的 average 均为「当日累计成交均价」（累计成交额/累计成交量），末根即全天 VWAP
+        if (t.average > 0) lastAvg = t.average;
+        cjeApprox += (t.vol || 0) * 100 * (t.current || 0);
       }
+      // 成交额 = 总量(手) × 100股 × 全天均价；均价缺失时退化为逐分钟「量×分钟收盘价」近似。
+      // 不能用「总量 × 当日收盘价」：盘中波动大时偏差显著（旧实现的错误口径）。
+      const cje = lastAvg > 0 ? cjl * 100 * lastAvg : cjeApprox;
       const zde = sp - zsValue;
       const zdf = zsValue !== 0 ? (zde / zsValue) * 100 : 0;
       const zf = zsValue !== 0 ? ((zg - zd) / zsValue) * 100 : 0;
@@ -1971,7 +2014,7 @@ const PriceTrend: React.FC<PriceTrendProps> = React.memo(
         zd,
         zs: zsValue,
         cjl,
-        cje: cjl * 100 * sp,
+        cje,
         zf,
         zdf,
         zde,

@@ -230,6 +230,35 @@ def _to_int(value: Any) -> int:
         return 0
 
 
+def _fold_auction_bar(trends):
+    """统一集合竞价口径：把独立的 09:25 竞价 bar 并入 09:30（与 tushare_api 同口径）。
+
+    腾讯分钟/分笔源带独立 09:25 竞价 bar，东财/Tushare 把竞价并入 09:30；
+    混拼时竞价量会被计两次，这里在源头统一，总量保持不变。
+    """
+    if not trends or not isinstance(trends, list):
+        return trends
+    idx25 = next(
+        (i for i, t in enumerate(trends)
+         if isinstance(t, dict) and str(t.get("datetime", ""))[-5:] == "09:25"),
+        None,
+    )
+    if idx25 is None:
+        return trends
+    v25 = _to_float(trends[idx25].get("vol"))
+    idx30 = next(
+        (i for i, t in enumerate(trends)
+         if isinstance(t, dict) and str(t.get("datetime", ""))[-5:] == "09:30"),
+        None,
+    )
+    if idx30 is not None:
+        if v25 > 0:
+            trends[idx30]["vol"] = _to_float(trends[idx30].get("vol")) + v25
+        return [t for i, t in enumerate(trends) if i != idx25]
+    trends[idx25]["datetime"] = str(trends[idx25].get("datetime", ""))[:-5] + "09:30"
+    return trends
+
+
 def get_index_trend_from_tencent(secid: str) -> List[Dict[str, Any]]:
     """指数分时：腾讯分钟接口（个股分笔接口不支持指数）
 
@@ -287,7 +316,7 @@ def get_index_trend_from_tencent(secid: str) -> List[Dict[str, Any]]:
             prev_close = current
         if not trends:
             return {"error": "No trend data available"}
-        return trends
+        return _fold_auction_bar(trends)
     except Exception as e:
         return {"error": str(e)}
 
@@ -859,7 +888,10 @@ class AkshareAPI:
                     "up": up,
                 })
                 prev_minute_close = current
-            
+
+            # 统一集合竞价口径（09:25 并入 09:30），避免与东财/Tushare 序列混拼时竞价量重复计入
+            trends = _fold_auction_bar(trends)
+
             return trends
         except Exception as e:
             try:
@@ -975,8 +1007,8 @@ class AkshareAPI:
                 "up": up,
             })
             prev_minute_close = current
-        
-        return trends
+
+        return _fold_auction_bar(trends)
     
     @staticmethod
     def get_sector_boards(bk_type: str = "industry") -> List[Dict[str, Any]]:

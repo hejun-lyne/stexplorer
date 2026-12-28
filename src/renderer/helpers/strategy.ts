@@ -675,7 +675,8 @@ export async function runBackTest(
               zs: prevKlines![prevKlines!.length - 1].sp,
             } as unknown as Stock.KLineItem;
             let totalVol = 0;
-            let totalAmount = 0;
+            let lastAvg = 0;
+            let approxAmount = 0;
             for (let n = 0; n < ts.length; n++) {
               const t = ts[n];
               if (!moment(date + ' ' + t.datetime).isAfter(ct)) {
@@ -687,12 +688,14 @@ export async function runBackTest(
                   dk.zd = t.current;
                 }
                 totalVol += t.vol;
-                // 分时 vol 单位为「手」，成交额 = 手 × 100股 × 均价（元）
-                totalAmount += t.vol * 100 * t.average;
+                // average 是「当日累计成交均价」，逐分钟累加 vol×累计均价 不等于成交额；
+                // 正确口径：总量(手)×100股×截至当前时刻的累计均价（末根 average）
+                if (t.average > 0) lastAvg = t.average;
+                approxAmount += t.vol * 100 * t.current;
               }
             }
             dk.cjl = totalVol;
-            dk.cje = totalAmount;
+            dk.cje = lastAvg > 0 ? totalVol * 100 * lastAvg : approxAmount;
             // 换手率 = (成交量(手) × 100) / 流通股(股) × 100%
             dk.hsl = stock.ltg > 0 ? ((totalVol * 100) / stock.ltg) * 100 : 0;
             return dk;

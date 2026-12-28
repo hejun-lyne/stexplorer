@@ -1107,6 +1107,16 @@ def write_minute(code: str, trade_date: str, records: List[Dict[str, Any]]) -> i
         ))
     if not rows:
         return 0
+    # 整日快照语义：先清掉该 (code, day) 的旧行再写入。
+    # 不同分时源对分钟标注的口径不同（腾讯带 09:25 竞价 bar、午后首分钟标 13:00；
+    # Tushare/东财竞价并入 09:30、午后首分钟标 13:01），逐行 upsert 会让两种口径
+    # 的行混存同一天，竞价量与午后首分钟被计两次（分时合成日K成交量偏大）。
+    # 调用方传入的始终是「当日完整序列」（盘中为截至当前的全量），整日替换不会丢分钟。
+    _execute(
+        _DAILY_DB,
+        "DELETE FROM minute_kline WHERE code=? AND trade_date=?",
+        (str(code), day),
+    )
     written = _executemany(
         _DAILY_DB,
         "INSERT INTO minute_kline(code, trade_date, trade_time, current, last, vol, average, up, updated_at) "
@@ -1128,6 +1138,59 @@ def write_minute(code: str, trade_date: str, records: List[Dict[str, Any]]) -> i
     return written
 
 
+def _normalize_auction_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """归一旧分钟库里的集合竞价 / 午后首分钟重复行（兼容历史混源数据）。
+
+    - 09:30 量 == 09:25 量 → 09:30 已含竞价（混源特征），丢弃 09:25；
+      不等 → 纯腾讯旧数据（09:30 是首根连续分钟），把 09:25 并入 09:30。
+    - 13:00 与 13:01 量相同 → 腾讯/Tushare 对午后首分钟的不同标注，丢弃 13:00。
+    """
+    if not rows:
+        return rows
+
+    def _vol(r):
+        try:
+            return float(r.get("vol") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _at(hhmm):
+        return next(
+            (i for i, r in enumerate(rows) if str(r.get("datetime", ""))[-5:] == hhmm),
+            None,
+        )
+
+    idx25, idx30 = _at("09:25"), _at("09:30")
+    if idx25 is not None and idx30 is not None:
+        v25, v30 = _vol(rows[idx25]), _vol(rows[idx30])
+        if v30 != v25 and v25 > 0:
+            rows[idx30]["vol"] = v30 + v25
+        rows = [r for i, r in enumerate(rows) if i != idx25]
+    idx1300, idx1301 = _at("13:00"), _at("13:01")
+    if idx1300 is not None and idx1301 is not None and _vol(rows[idx1300]) == _vol(rows[idx1301]):
+        rows = [r for i, r in enumerate(rows) if i != idx1300]
+    return rows
+
+
+def _normalize_minute_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """清洗旧分钟库的混源行：只保留最完整的一个写入批次，再做竞价口径归一。
+
+    旧版逐行 upsert 会把不同写入批次（不同分时源）的行混存同一天；
+    保留行数最多的批次（同数取最新），避免竞价量 / 午后首分钟被重复计入。
+    """
+    if not rows:
+        return rows
+    batches: Dict[Any, List[Dict[str, Any]]] = {}
+    for r in rows:
+        batches.setdefault(r.get("updated_at"), []).append(r)
+    if len(batches) > 1:
+        rows = max(
+            batches.values(),
+            key=lambda rs: (len(rs), max(x.get("updated_at") or 0 for x in rs)),
+        )
+    return _normalize_auction_rows(rows)
+
+
 def read_minute(code: str, trade_date: str) -> List[Dict[str, Any]]:
     """读取某日分钟线（升序）：优先热表，缺失时回退 Parquet 归档。"""
     day = _norm_date(trade_date)
@@ -1135,17 +1198,17 @@ def read_minute(code: str, trade_date: str) -> List[Dict[str, Any]]:
         return []
     rows = _query(
         _DAILY_DB,
-        "SELECT trade_time, current, last, vol, average, up FROM minute_kline "
+        "SELECT trade_time, current, last, vol, average, up, updated_at FROM minute_kline "
         "WHERE code=? AND trade_date=? ORDER BY trade_time ASC",
         (str(code), day),
     )
     if rows:
-        return [{
+        return _normalize_minute_rows([{
             "datetime": f"{day} {r['trade_time']}", "current": r["current"], "last": r["last"],
-            "vol": r["vol"], "average": r["average"], "up": r["up"],
-        } for r in rows]
+            "vol": r["vol"], "average": r["average"], "up": r["up"], "updated_at": r["updated_at"],
+        } for r in rows])
     archive = _read_parquet(_minute_archive_path(str(code), day))
-    return sorted(archive, key=lambda x: str(x.get("datetime", "")))
+    return _normalize_minute_rows(sorted(archive, key=lambda x: str(x.get("datetime", ""))))
 
 
 def minute_has(code: str, trade_date: str) -> bool:

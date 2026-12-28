@@ -332,6 +332,38 @@ def _scale_trends_to_qfq(trends, scale: float):
     return out
 
 
+def _fold_auction_bar(trends):
+    """统一集合竞价口径：把独立的 09:25 竞价 bar 并入 09:30。
+
+    腾讯分钟/分笔源会输出独立的 09:25 竞价 bar（09:30 是首根连续竞价分钟），
+    而东财 trends2 / Tushare 1分钟把竞价量并入 09:30。两类序列在前端拼接或
+    分钟库混存时，竞价量会被计两次（分时合成的日K成交量偏大）。
+    这里在源头统一成「无 09:25、竞价并入 09:30」，总量保持不变。
+    """
+    if not trends or not isinstance(trends, list):
+        return trends
+    idx25 = next(
+        (i for i, t in enumerate(trends)
+         if isinstance(t, dict) and str(t.get("datetime", ""))[-5:] == "09:25"),
+        None,
+    )
+    if idx25 is None:
+        return trends
+    v25 = _to_float(trends[idx25].get("vol"))
+    idx30 = next(
+        (i for i, t in enumerate(trends)
+         if isinstance(t, dict) and str(t.get("datetime", ""))[-5:] == "09:30"),
+        None,
+    )
+    if idx30 is not None:
+        if v25 > 0:
+            trends[idx30]["vol"] = _to_float(trends[idx30].get("vol")) + v25
+        return [t for i, t in enumerate(trends) if i != idx25]
+    # 没有 09:30 bar（只有竞价等异常数据）：把 09:25 改标为 09:30，保持口径一致
+    trends[idx25]["datetime"] = str(trends[idx25].get("datetime", ""))[:-5] + "09:30"
+    return trends
+
+
 def _to_float(val) -> float:
     try:
         if val is None:
@@ -2364,7 +2396,7 @@ class TushareAPI:
                 prev_close = current
             if not trends:
                 return {"error": "No trend data available"}
-            return trends
+            return _fold_auction_bar(trends)
         except Exception as e:
             return {"error": str(e)}
 
@@ -2433,10 +2465,12 @@ class TushareAPI:
         now_dt = datetime.now()
 
         # 1. 非交易时段（当日行情已走完）优先命中本地分钟库，避免重复请求
+        # 完整性校验：盘中写入的半截分时（如只到 13:47）不能当完整日用，
+        # 否则分时合成的当日K成交量/额会明显偏小；不完整时继续往下走实时接口补全。
         if is_stock and (now_dt.hour, now_dt.minute) >= (15, 5):
             try:
                 saved = _db_read_minute(code, today)
-                if saved:
+                if saved and str(saved[-1].get("datetime", ""))[-5:] >= "15:00":
                     _db_log_update("minute", f"{code} {today}", "hit", len(saved))
                     return saved
             except Exception:
@@ -2538,6 +2572,9 @@ class TushareAPI:
                     "up": up,
                 })
                 prev_minute_close = current
+
+            # 统一集合竞价口径（09:25 并入 09:30），与腾讯分钟/东财/Tushare 一致
+            trends = _fold_auction_bar(trends)
 
             # 落库：minute_parquet/date=YYYY-MM-DD/{code}.parquet + daily.db/minute_kline
             if is_stock and trends:
